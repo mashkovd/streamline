@@ -21,6 +21,13 @@ var _ = Describe("Server", Label("unit", "server"), func() {
 		DeferCleanup(func() { ts.Close() })
 	})
 
+	It("returns 404 on the disabled MCP endpoint", Label("media-mcp"), func() {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp", nil)
+		resp := httptest.NewRecorder()
+		srv.Router().ServeHTTP(resp, req)
+		Expect(resp.Code).To(Equal(http.StatusNotFound))
+	})
+
 	Describe("GET /health", func() {
 		It("should return healthy status without auth", func() {
 			resp, err := http.Get(ts.URL + "/health")
