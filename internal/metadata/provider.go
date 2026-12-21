@@ -152,8 +152,9 @@ type EpisodeInfo struct {
 
 // SeasonInfo is a season summary (episodes are carried flat on TVDetails).
 type SeasonInfo struct {
-	Number uint16
-	Name   string
+	EpisodeCount int
+	Number       uint16
+	Name         string
 }
 
 // SeriesType mirrors the schema enum values.
@@ -167,6 +168,7 @@ const (
 
 // TVDetails is the full TVDB record used to seed a show + its seasons/episodes.
 type TVDetails struct {
+	TMDBTVID uint32
 	TVResult
 	Status     string // "continuing" | "ended"
 	Type       SeriesType

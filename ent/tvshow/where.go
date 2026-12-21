@@ -100,6 +100,11 @@ func TvdbID(v uint32) predicate.TVShow {
 	return predicate.TVShow(sql.FieldEQ(FieldTvdbID, v))
 }
 
+// TmdbTvID applies equality check predicate on the "tmdb_tv_id" field. It's identical to TmdbTvIDEQ.
+func TmdbTvID(v uint32) predicate.TVShow {
+	return predicate.TVShow(sql.FieldEQ(FieldTmdbTvID, v))
+}
+
 // ImdbID applies equality check predicate on the "imdb_id" field. It's identical to ImdbIDEQ.
 func ImdbID(v string) predicate.TVShow {
 	return predicate.TVShow(sql.FieldEQ(FieldImdbID, v))
@@ -618,6 +623,66 @@ func TvdbIDLT(v uint32) predicate.TVShow {
 // TvdbIDLTE applies the LTE predicate on the "tvdb_id" field.
 func TvdbIDLTE(v uint32) predicate.TVShow {
 	return predicate.TVShow(sql.FieldLTE(FieldTvdbID, v))
+}
+
+// TvdbIDIsNil applies the IsNil predicate on the "tvdb_id" field.
+func TvdbIDIsNil() predicate.TVShow {
+	return predicate.TVShow(sql.FieldIsNull(FieldTvdbID))
+}
+
+// TvdbIDNotNil applies the NotNil predicate on the "tvdb_id" field.
+func TvdbIDNotNil() predicate.TVShow {
+	return predicate.TVShow(sql.FieldNotNull(FieldTvdbID))
+}
+
+// TmdbTvIDEQ applies the EQ predicate on the "tmdb_tv_id" field.
+func TmdbTvIDEQ(v uint32) predicate.TVShow {
+	return predicate.TVShow(sql.FieldEQ(FieldTmdbTvID, v))
+}
+
+// TmdbTvIDNEQ applies the NEQ predicate on the "tmdb_tv_id" field.
+func TmdbTvIDNEQ(v uint32) predicate.TVShow {
+	return predicate.TVShow(sql.FieldNEQ(FieldTmdbTvID, v))
+}
+
+// TmdbTvIDIn applies the In predicate on the "tmdb_tv_id" field.
+func TmdbTvIDIn(vs ...uint32) predicate.TVShow {
+	return predicate.TVShow(sql.FieldIn(FieldTmdbTvID, vs...))
+}
+
+// TmdbTvIDNotIn applies the NotIn predicate on the "tmdb_tv_id" field.
+func TmdbTvIDNotIn(vs ...uint32) predicate.TVShow {
+	return predicate.TVShow(sql.FieldNotIn(FieldTmdbTvID, vs...))
+}
+
+// TmdbTvIDGT applies the GT predicate on the "tmdb_tv_id" field.
+func TmdbTvIDGT(v uint32) predicate.TVShow {
+	return predicate.TVShow(sql.FieldGT(FieldTmdbTvID, v))
+}
+
+// TmdbTvIDGTE applies the GTE predicate on the "tmdb_tv_id" field.
+func TmdbTvIDGTE(v uint32) predicate.TVShow {
+	return predicate.TVShow(sql.FieldGTE(FieldTmdbTvID, v))
+}
+
+// TmdbTvIDLT applies the LT predicate on the "tmdb_tv_id" field.
+func TmdbTvIDLT(v uint32) predicate.TVShow {
+	return predicate.TVShow(sql.FieldLT(FieldTmdbTvID, v))
+}
+
+// TmdbTvIDLTE applies the LTE predicate on the "tmdb_tv_id" field.
+func TmdbTvIDLTE(v uint32) predicate.TVShow {
+	return predicate.TVShow(sql.FieldLTE(FieldTmdbTvID, v))
+}
+
+// TmdbTvIDIsNil applies the IsNil predicate on the "tmdb_tv_id" field.
+func TmdbTvIDIsNil() predicate.TVShow {
+	return predicate.TVShow(sql.FieldIsNull(FieldTmdbTvID))
+}
+
+// TmdbTvIDNotNil applies the NotNil predicate on the "tmdb_tv_id" field.
+func TmdbTvIDNotNil() predicate.TVShow {
+	return predicate.TVShow(sql.FieldNotNull(FieldTmdbTvID))
 }
 
 // ImdbIDEQ applies the EQ predicate on the "imdb_id" field.

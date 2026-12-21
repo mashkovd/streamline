@@ -79,6 +79,7 @@ type Manager interface {
 		tmdbID uint32,
 		qualityProfile string,
 	) (*ent.Movie, string, error)
+	AddUnmonitored(ctx context.Context, tmdbID uint32) (*ent.Movie, error)
 	FilterList(
 		ctx context.Context,
 		p FilterParams,
@@ -204,6 +205,20 @@ func (s *Service) Add(
 	tmdbID uint32,
 	qualityProfile string,
 ) (*ent.Movie, string, error) {
+	return s.add(ctx, tmdbID, qualityProfile, nil)
+}
+
+// AddUnmonitored registers a movie for manual selection. Set the flag in the
+// insert so a concurrent RSS scan cannot grab a release before confirmation.
+func (s *Service) AddUnmonitored(ctx context.Context, tmdbID uint32) (*ent.Movie, error) {
+	monitored := false
+	m, _, err := s.add(ctx, tmdbID, "", &monitored)
+	return m, err
+}
+
+func (s *Service) add(
+	ctx context.Context, tmdbID uint32, qualityProfile string, monitored *bool,
+) (*ent.Movie, string, error) {
 	ctx, span := tracer.Start(ctx, "movie.add",
 		trace.WithAttributes(
 			attribute.Int64("tmdb.id", int64(tmdbID)),
@@ -242,6 +257,7 @@ func (s *Service) Add(
 		TmdbID:         tmdbID,
 		IMDbID:         details.IMDbID,
 		Status:         entmovie.StatusWanted,
+		Monitored:      monitored,
 		Overview:       details.Overview,
 		Runtime:        details.Runtime,
 		QualityProfile: qualityProfile,

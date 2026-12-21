@@ -37,6 +37,8 @@ const (
 	FieldMonitored = "monitored"
 	// FieldTvdbID holds the string denoting the tvdb_id field in the database.
 	FieldTvdbID = "tvdb_id"
+	// FieldTmdbTvID holds the string denoting the tmdb_tv_id field in the database.
+	FieldTmdbTvID = "tmdb_tv_id"
 	// FieldImdbID holds the string denoting the imdb_id field in the database.
 	FieldImdbID = "imdb_id"
 	// FieldPosterPath holds the string denoting the poster_path field in the database.
@@ -113,6 +115,7 @@ var Columns = []string{
 	FieldType,
 	FieldMonitored,
 	FieldTvdbID,
+	FieldTmdbTvID,
 	FieldImdbID,
 	FieldPosterPath,
 	FieldNetwork,
@@ -267,6 +270,11 @@ func ByMonitored(opts ...sql.OrderTermOption) OrderOption {
 // ByTvdbID orders the results by the tvdb_id field.
 func ByTvdbID(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldTvdbID, opts...).ToFunc()
+}
+
+// ByTmdbTvID orders the results by the tmdb_tv_id field.
+func ByTmdbTvID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldTmdbTvID, opts...).ToFunc()
 }
 
 // ByImdbID orders the results by the imdb_id field.

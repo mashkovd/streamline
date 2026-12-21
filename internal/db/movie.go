@@ -22,6 +22,7 @@ type CreateMovieParams struct {
 	TmdbID         uint32
 	IMDbID         string
 	Status         movie.Status
+	Monitored      *bool
 	Overview       string
 	Runtime        uint16
 	QualityProfile string
@@ -47,6 +48,7 @@ func (db *DB) CreateMovie(
 		SetTmdbID(p.TmdbID).
 		SetImdbID(p.IMDbID).
 		SetStatus(p.Status).
+		SetNillableMonitored(p.Monitored).
 		SetNillableReleaseDate(p.ReleaseDate)
 	if p.Overview != "" {
 		b.SetOverview(p.Overview)

@@ -290,6 +290,7 @@ type Downloader interface {
 		result indexer.SearchResult,
 		movieID uint32,
 	) (*ent.DownloadRecord, error)
+	GrabLimited(ctx context.Context, result indexer.SearchResult, movieID uint32, limit int64) (*ent.DownloadRecord, error)
 	GrabEpisode(
 		ctx context.Context,
 		result indexer.SearchResult,
@@ -840,6 +841,24 @@ func (d *download) Grab(
 	return d.grab(ctx, result, movieID, 0, 0, 0, "", nil)
 }
 
+// GrabLimited checks both the advertised size and the exact metadata sent
+// to the client. Other grab paths retain their normal magnet behaviour.
+func (d *download) GrabLimited(
+	ctx context.Context, result indexer.SearchResult, movieID uint32, limit int64,
+) (*ent.DownloadRecord, error) {
+	if result.Size <= 0 || result.Size > limit {
+		return nil, ErrPayloadSize
+	}
+	return d.grabWith(ctx, result, movieID, 0, 0, 0, "", nil, grabTarget{maxPayloadBytes: limit})
+}
+
+func (d *download) GrabTVLimited(ctx context.Context, r indexer.SearchResult, ids []uint32, limit int64) (*ent.DownloadRecord, error) {
+	if len(ids) == 0 || ids[0] == 0 || r.Size <= 0 || r.Size > limit {
+		return nil, ErrPayloadSize
+	}
+	return d.grabWith(ctx, r, 0, ids[0], 0, 0, "", ids, grabTarget{maxPayloadBytes: limit})
+}
+
 // GrabEpisode mirrors Grab for a TV episode. Episode status transitions are
 // owned by the caller (the TV missing searcher), so this does not touch episode
 // rows. wantedEpisodes is the set of episode IDs this release is grabbed to
@@ -929,8 +948,9 @@ type pendingSelection struct {
 // grabTarget names what a grab is for when it is not one of the four ids grab
 // takes positionally: a discography pack's artist and the albums it links.
 type grabTarget struct {
-	artistID     uint32
-	packAlbumIDs []uint32
+	maxPayloadBytes int64
+	artistID        uint32
+	packAlbumIDs    []uint32
 }
 
 // grabTarget is grab for a target the positional ids cannot name.
@@ -1026,7 +1046,7 @@ func (d *download) grabWith(
 	// another pass may have grabbed for the same title since: a second
 	// release of one episode would download beside the first. A person
 	// grabbing by hand may want exactly that, so only automatic grabs stop.
-	if automatic(ctx) && (movieID != 0 || episodeID != 0) {
+	if (automatic(ctx) || (target.maxPayloadBytes > 0 && episodeID != 0)) && (movieID != 0 || episodeID != 0) {
 		episodes := wantedEpisodes
 		if episodeID != 0 {
 			episodes = append(slices.Clone(episodes), episodeID)
@@ -1071,6 +1091,14 @@ func (d *download) grabWith(
 			span,
 			fmt.Errorf("fetch torrent: %w", err),
 		)
+	}
+
+	if target.maxPayloadBytes > 0 {
+		result.Size, err = verifyPayload(ctx, client, &src, target.maxPayloadBytes)
+		if err != nil {
+			outcome = "payload_size_rejected"
+			return nil, otelx.RecordSpanError(span, err)
+		}
 	}
 
 	localHash := localInfoHash(src)
@@ -1287,7 +1315,15 @@ func (d *download) grabWith(
 	case selectivePending:
 		recordParams.SelectionState = downloadrecord.SelectionStatePending
 	}
-	record, err := d.db.CreateDownloadRecord(ctx, recordParams)
+	// The client has already accepted the TV payload. Persist the record
+	// under a short independent deadline even if the caller disconnected.
+	persist := ctx
+	if episodeID != 0 && target.maxPayloadBytes > 0 {
+		var cancel context.CancelFunc
+		persist, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+	}
+	record, err := d.db.CreateDownloadRecord(persist, recordParams)
 	if err != nil {
 		outcome = "db_record_failed"
 		return nil, otelx.RecordSpanError(

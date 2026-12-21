@@ -36,7 +36,8 @@ func (TVShow) Fields() []ent.Field {
 			Values("standard", "anime", "daily").
 			Default("standard"),
 		field.Bool("monitored").Default(true),
-		field.Uint32("tvdb_id").Unique(),
+		field.Uint32("tvdb_id").Optional().Unique(),
+		field.Uint32("tmdb_tv_id").Optional().Unique(),
 		// The IMDb id TVDB links the series to; see Movie.imdb_id.
 		field.String("imdb_id").Optional(),
 		field.String("poster_path").Optional(),

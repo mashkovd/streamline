@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -132,9 +134,48 @@ func (s *Service) Add(
 	tvdbID uint32,
 	qualityProfile string,
 ) (*ent.TVShow, error) {
-	ctx, span := tracer.Start(
-		ctx,
-		"tvshow.add",
+	return s.addSeries(ctx, tvdbID, qualityProfile, nil)
+}
+
+// A marker under the data directory preserves provider identity across
+// restarts without changing the SQLite schema. Include creation time so
+// an orphaned marker cannot redirect a later import of the same title.
+func sourceFile(root string, show *ent.TVShow) string {
+	return filepath.Join(root, "tmdb-tv", fmt.Sprintf("%d-%d-%d", show.ID, show.TvdbID, show.CreateTime.UnixNano()))
+}
+func recordSource(root string, show *ent.TVShow) error {
+	name := sourceFile(root, show)
+	if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+func usesTMDB(root string, show *ent.TVShow) (bool, error) {
+	st, err := os.Lstat(sourceFile(root, show))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !st.Mode().IsRegular() {
+		return false, errors.New("invalid series source")
+	}
+	return true, nil
+}
+
+func (s *Service) AddManualSeries(ctx context.Context, d *metadata.TVDetails) (*ent.TVShow, error) {
+	if d == nil || (d.TVDBID == 0 && d.TMDBTVID == 0) {
+		return nil, metadata.ErrNotFound
+	}
+	return s.addSeries(ctx, d.TVDBID, "", d)
+}
+func (s *Service) addSeries(ctx context.Context, tvdbID uint32, qualityProfile string, manual *metadata.TVDetails) (*ent.TVShow, error) {
+	ctx, span := tracer.Start(ctx, "tvshow.add",
 		trace.WithAttributes(
 			attribute.Int("tvdb.id", int(tvdbID)),
 			attribute.String("quality_profile", qualityProfile),
@@ -151,18 +192,34 @@ func (s *Service) Add(
 		return nil, otelx.RecordSpanError(span, ErrNoQualityProfile)
 	}
 
-	d, err := s.metadata.GetSeries(ctx, tvdbID)
+	d := manual
+	var err error
+	if d == nil {
+		d, err = s.metadata.GetSeries(ctx, tvdbID)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("tvdb get series: %w", err)
 	}
-	cast := s.seriesCast(ctx, tvdbID)
+	var source func(*ent.TVShow) error
+	var cast []metadata.CastMember
+	seasons := seedSeasons(d)
+	if manual == nil {
+		cast = s.seriesCast(ctx, tvdbID)
+	} else {
+		source = func(show *ent.TVShow) error { return recordSource(config.Get().DataDir, show) }
+		for i := range seasons {
+			seasons[i].Unmonitored = true
+		}
+	}
 
 	show, err := s.db.CreateTVShow(ctx, db.CreateTVShowParams{
+		RecordSource:   source,
 		Title:          d.Title,
 		OriginalTitle:  d.OriginalTitle,
 		Year:           d.Year,
 		Overview:       d.Overview,
 		TvdbID:         d.TVDBID,
+		TmdbTvID:       d.TMDBTVID,
 		IMDbID:         d.IMDbID,
 		SeriesStatus:   d.Status,
 		Type:           string(d.Type),
@@ -176,7 +233,8 @@ func (s *Service) Add(
 		Cast:           cast,
 		PosterPath:     d.PosterPath,
 		QualityProfile: qualityProfile,
-		Seasons:        seedSeasons(d),
+		Seasons:        seasons,
+		Unmonitored:    manual != nil,
 		FirstAired:     metadata.ParseISODate(d.FirstAired),
 	})
 	if err != nil {
@@ -1032,7 +1090,39 @@ func (s *Service) RefreshOne(ctx context.Context, id uint32) (*ent.TVShow, error
 	if err != nil {
 		return nil, otelx.RecordSpanError(span, err)
 	}
-	d, err := s.metadata.GetSeries(ctx, show.TvdbID)
+	manual, err := usesTMDB(config.Get().DataDir, show)
+	if err != nil {
+		return nil, err
+	}
+	// A restored database may lack its marker. Never implicitly convert an
+	// unmonitored tree lacking episode provider identities into monitored TVDB seeds.
+	if !manual && !show.Monitored {
+		seen, identified := false, false
+		for _, se := range show.Edges.Seasons {
+			for _, ep := range se.Edges.Episodes {
+				seen = true
+				identified = identified || ep.TvdbID != 0
+			}
+		}
+		if seen && !identified {
+			return nil, errors.New("verify series metadata source before refreshing")
+		}
+	}
+	var d *metadata.TVDetails
+	if show.TmdbTvID != 0 {
+		if !manual {
+			return nil, metadata.ErrNotFound
+		}
+		if show.TvdbID == 0 {
+			d, err = metadata.NewTMDB().TVForRegistration(ctx, show.TmdbTvID)
+		} else {
+			d, err = metadata.NewTMDB().TVDetailsByID(ctx, show.TmdbTvID, show.TvdbID, nil)
+		}
+	} else if manual {
+		d, err = metadata.NewTMDB().TVByTVDB(ctx, show.TvdbID)
+	} else {
+		d, err = s.metadata.GetSeries(ctx, show.TvdbID)
+	}
 	if errors.Is(err, metadata.ErrNotFound) {
 		return show, otelx.RecordSpanError(span, s.db.ReportChange(
 			ctx, showOwner(id), metadatachange.KindSeriesRemoved, "", nil,
@@ -1041,6 +1131,9 @@ func (s *Service) RefreshOne(ctx context.Context, id uint32) (*ent.TVShow, error
 	if err != nil {
 		return nil, otelx.RecordSpanError(span, fmt.Errorf("tvdb refresh: %w", err))
 	}
+	if show.TmdbTvID != 0 && (d == nil || d.TMDBTVID != show.TmdbTvID || d.TVDBID != show.TvdbID) {
+		return nil, metadata.ErrSeriesIdentity
+	}
 	if err := s.db.ClearChange(
 		ctx,
 		showOwner(id),
@@ -1048,7 +1141,10 @@ func (s *Service) RefreshOne(ctx context.Context, id uint32) (*ent.TVShow, error
 	); err != nil {
 		return nil, otelx.RecordSpanError(span, err)
 	}
-	cast := s.seriesCast(ctx, show.TvdbID)
+	var cast []metadata.CastMember
+	if !manual {
+		cast = s.seriesCast(ctx, show.TvdbID)
+	}
 	// Persist refreshed provider fields so changes (status, rating, network,
 	// etc.) surface. Season/episode reconciliation is tracked separately.
 	if err := s.db.UpdateTVShowMetadata(ctx, id, db.UpdateTVShowMetadataParams{
@@ -1077,7 +1173,13 @@ func (s *Service) RefreshOne(ctx context.Context, id uint32) (*ent.TVShow, error
 	// admin decides: the listing is third-party data, and a valid-but-short
 	// one — a provider mid-edit, a renumbered season — is not evidence the
 	// media is unwanted.
-	unlisted, err := s.db.ReconcileEpisodes(ctx, id, seedSeasons(d), true)
+	seasons := seedSeasons(d)
+	if manual {
+		for i := range seasons {
+			seasons[i].Unmonitored = true
+		}
+	}
+	unlisted, err := s.db.ReconcileEpisodes(ctx, id, seasons, true)
 	if err != nil {
 		return nil, otelx.RecordSpanError(span, err)
 	}

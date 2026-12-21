@@ -12,10 +12,12 @@ import (
 	"github.com/stretchr/testify/mock"
 
 	"github.com/datahearth/streamline/ent"
+	"github.com/datahearth/streamline/ent/downloadrecord"
 	"github.com/datahearth/streamline/internal/auth"
 	"github.com/datahearth/streamline/internal/download"
 	downloadmocks "github.com/datahearth/streamline/internal/download/mocks"
 	"github.com/datahearth/streamline/internal/indexer"
+	"github.com/datahearth/streamline/internal/metadata"
 )
 
 var _ = Describe("Media MCP", Label("unit", "server", "media-mcp"), func() {
@@ -64,7 +66,7 @@ var _ = Describe("Media MCP", Label("unit", "server", "media-mcp"), func() {
 
 		tools, err := session.ListTools(ctx, nil)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(tools.Tools).To(HaveLen(4))
+		Expect(tools.Tools).To(HaveLen(12))
 		resource, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: releasePickerURI})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(resource.Contents).To(HaveLen(1))
@@ -84,6 +86,53 @@ var _ = Describe("Media MCP", Label("unit", "server", "media-mcp"), func() {
 		}
 	})
 
+	It("reports a completed record after it leaves the queue without leaking paths or hashes", func(ctx SpecContext) {
+		app := newAPIKeyApp()
+		now := time.Now()
+		app.store.EXPECT().FindDownloadRecordByID(mock.Anything, uint32(7)).Return(&ent.DownloadRecord{
+			ID: 7, Status: downloadrecord.StatusCompleted, ImportedAt: &now, SavePath: "private", TorrentHash: "private",
+		}, nil).Once()
+		session := connectMediaMCP(ctx, New(Deps{Store: app.store}))
+		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "download_status", Arguments: map[string]any{"download_id": 7}})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.IsError).To(BeFalse())
+		raw := result.Content[0].(*mcp.TextContent).Text
+		Expect(raw).To(ContainSubstring("completed"))
+		Expect(raw).To(ContainSubstring("not_configured"))
+		Expect(raw).NotTo(ContainSubstring("private"))
+	})
+
+	It("resolves library IDs and requires a separate confirmation to register a new title", func(ctx SpecContext) {
+		app := newAPIKeyApp()
+		app.metadata.EXPECT().SearchMovie(mock.Anything, "Example", uint16(2020)).Return([]metadata.MovieResult{
+			{TMDBID: 1, Title: "Existing"}, {TMDBID: 2, Title: "New", Year: 2020},
+		}, nil).Once()
+		app.store.EXPECT().FindMoviesByTMDBIDs(mock.Anything, []uint32{1, 2}).Return([]*ent.Movie{{ID: 7, TmdbID: 1}}, nil).Once()
+		app.movies.EXPECT().GetByTMDBID(mock.Anything, uint32(2)).Return(nil, nil).Once()
+		app.movies.EXPECT().AddUnmonitored(mock.Anything, uint32(2)).Return(&ent.Movie{ID: 9, TmdbID: 2, Title: "New"}, nil).Once()
+		session := connectMediaMCP(ctx, New(Deps{Metadata: app.metadata, Movies: app.movies, Store: app.store}))
+		call := func(name string, args map[string]any, wantError bool) *mcp.CallToolResult {
+			GinkgoHelper()
+			res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.IsError).To(Equal(wantError))
+			return res
+		}
+		call("search_movie_titles", map[string]any{"query": " "}, true)
+		res := call("search_movie_titles", map[string]any{"query": " Example ", "year": 2020}, false)
+		var data struct{ Movies []mcpTitle }
+		Expect(json.Unmarshal([]byte(res.Content[0].(*mcp.TextContent).Text), &data)).To(Succeed())
+		Expect(data.Movies).To(HaveLen(2))
+		Expect(data.Movies[0].MovieID).To(Equal(uint32(7)))
+		Expect(*data.Movies[0].AlreadyAdded).To(BeTrue())
+		Expect(data.Movies[1].AlreadyAdded).To(BeNil())
+		args := map[string]any{"tmdb_id": data.Movies[1].TmdbId, "confirm": false}
+		call("add_movie_to_library", args, true)
+		args["confirm"] = true
+		registered := call("add_movie_to_library", args, false)
+		Expect(registered.Content[0].(*mcp.TextContent).Text).To(ContainSubstring(`"movie_id":9`))
+	})
+
 	It("offers only eligible results and dispatches the confirmed choice once", func(ctx SpecContext) {
 		app := newAPIKeyApp()
 		movie := &ent.Movie{ID: 5, Title: "Test Movie", TmdbID: 550}
@@ -96,9 +145,9 @@ var _ = Describe("Media MCP", Label("unit", "server", "media-mcp"), func() {
 			}, nil).Once()
 		app.store.EXPECT().ListReleaseGrabs(mock.Anything, uint32(5), uint32(0), mock.Anything, mock.Anything).
 			Return(nil, nil).Once()
-		app.downloads.EXPECT().Grab(mock.Anything, mock.MatchedBy(func(result indexer.SearchResult) bool {
+		app.downloads.EXPECT().GrabLimited(mock.Anything, mock.MatchedBy(func(result indexer.SearchResult) bool {
 			return result.Download == "magnet:?xt=urn:btih:abc123" && result.Size == maxMCPRelease
-		}), uint32(5)).Return(&ent.DownloadRecord{ID: 14}, nil).Once()
+		}), uint32(5), int64(maxMCPRelease)).Return(&ent.DownloadRecord{ID: 14}, nil).Once()
 		session := connectMediaMCP(ctx, New(Deps{
 			Movies: app.movies, Indexers: app.indexers, Store: app.store, Downloads: app.downloads,
 		}))

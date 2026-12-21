@@ -198,6 +198,39 @@ func (_u *TVShowUpdate) AddTvdbID(v int32) *TVShowUpdate {
 	return _u
 }
 
+// ClearTvdbID clears the value of the "tvdb_id" field.
+func (_u *TVShowUpdate) ClearTvdbID() *TVShowUpdate {
+	_u.mutation.ClearTvdbID()
+	return _u
+}
+
+// SetTmdbTvID sets the "tmdb_tv_id" field.
+func (_u *TVShowUpdate) SetTmdbTvID(v uint32) *TVShowUpdate {
+	_u.mutation.ResetTmdbTvID()
+	_u.mutation.SetTmdbTvID(v)
+	return _u
+}
+
+// SetNillableTmdbTvID sets the "tmdb_tv_id" field if the given value is not nil.
+func (_u *TVShowUpdate) SetNillableTmdbTvID(v *uint32) *TVShowUpdate {
+	if v != nil {
+		_u.SetTmdbTvID(*v)
+	}
+	return _u
+}
+
+// AddTmdbTvID adds value to the "tmdb_tv_id" field.
+func (_u *TVShowUpdate) AddTmdbTvID(v int32) *TVShowUpdate {
+	_u.mutation.AddTmdbTvID(v)
+	return _u
+}
+
+// ClearTmdbTvID clears the value of the "tmdb_tv_id" field.
+func (_u *TVShowUpdate) ClearTmdbTvID() *TVShowUpdate {
+	_u.mutation.ClearTmdbTvID()
+	return _u
+}
+
 // SetImdbID sets the "imdb_id" field.
 func (_u *TVShowUpdate) SetImdbID(v string) *TVShowUpdate {
 	_u.mutation.SetImdbID(v)
@@ -696,6 +729,18 @@ func (_u *TVShowUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if value, ok := _u.mutation.AddedTvdbID(); ok {
 		_spec.AddField(tvshow.FieldTvdbID, field.TypeUint32, value)
 	}
+	if _u.mutation.TvdbIDCleared() {
+		_spec.ClearField(tvshow.FieldTvdbID, field.TypeUint32)
+	}
+	if value, ok := _u.mutation.TmdbTvID(); ok {
+		_spec.SetField(tvshow.FieldTmdbTvID, field.TypeUint32, value)
+	}
+	if value, ok := _u.mutation.AddedTmdbTvID(); ok {
+		_spec.AddField(tvshow.FieldTmdbTvID, field.TypeUint32, value)
+	}
+	if _u.mutation.TmdbTvIDCleared() {
+		_spec.ClearField(tvshow.FieldTmdbTvID, field.TypeUint32)
+	}
 	if value, ok := _u.mutation.ImdbID(); ok {
 		_spec.SetField(tvshow.FieldImdbID, field.TypeString, value)
 	}
@@ -1141,6 +1186,39 @@ func (_u *TVShowUpdateOne) SetNillableTvdbID(v *uint32) *TVShowUpdateOne {
 // AddTvdbID adds value to the "tvdb_id" field.
 func (_u *TVShowUpdateOne) AddTvdbID(v int32) *TVShowUpdateOne {
 	_u.mutation.AddTvdbID(v)
+	return _u
+}
+
+// ClearTvdbID clears the value of the "tvdb_id" field.
+func (_u *TVShowUpdateOne) ClearTvdbID() *TVShowUpdateOne {
+	_u.mutation.ClearTvdbID()
+	return _u
+}
+
+// SetTmdbTvID sets the "tmdb_tv_id" field.
+func (_u *TVShowUpdateOne) SetTmdbTvID(v uint32) *TVShowUpdateOne {
+	_u.mutation.ResetTmdbTvID()
+	_u.mutation.SetTmdbTvID(v)
+	return _u
+}
+
+// SetNillableTmdbTvID sets the "tmdb_tv_id" field if the given value is not nil.
+func (_u *TVShowUpdateOne) SetNillableTmdbTvID(v *uint32) *TVShowUpdateOne {
+	if v != nil {
+		_u.SetTmdbTvID(*v)
+	}
+	return _u
+}
+
+// AddTmdbTvID adds value to the "tmdb_tv_id" field.
+func (_u *TVShowUpdateOne) AddTmdbTvID(v int32) *TVShowUpdateOne {
+	_u.mutation.AddTmdbTvID(v)
+	return _u
+}
+
+// ClearTmdbTvID clears the value of the "tmdb_tv_id" field.
+func (_u *TVShowUpdateOne) ClearTmdbTvID() *TVShowUpdateOne {
+	_u.mutation.ClearTmdbTvID()
 	return _u
 }
 
@@ -1671,6 +1749,18 @@ func (_u *TVShowUpdateOne) sqlSave(ctx context.Context) (_node *TVShow, err erro
 	}
 	if value, ok := _u.mutation.AddedTvdbID(); ok {
 		_spec.AddField(tvshow.FieldTvdbID, field.TypeUint32, value)
+	}
+	if _u.mutation.TvdbIDCleared() {
+		_spec.ClearField(tvshow.FieldTvdbID, field.TypeUint32)
+	}
+	if value, ok := _u.mutation.TmdbTvID(); ok {
+		_spec.SetField(tvshow.FieldTmdbTvID, field.TypeUint32, value)
+	}
+	if value, ok := _u.mutation.AddedTmdbTvID(); ok {
+		_spec.AddField(tvshow.FieldTmdbTvID, field.TypeUint32, value)
+	}
+	if _u.mutation.TmdbTvIDCleared() {
+		_spec.ClearField(tvshow.FieldTmdbTvID, field.TypeUint32)
 	}
 	if value, ok := _u.mutation.ImdbID(); ok {
 		_spec.SetField(tvshow.FieldImdbID, field.TypeString, value)

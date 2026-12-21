@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/datahearth/streamline/internal/auth"
+	"github.com/datahearth/streamline/internal/download"
+	"github.com/datahearth/streamline/internal/indexer"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -26,6 +28,10 @@ const (
 var releasePickerHTML string
 
 type releaseChoice struct {
+	tv        tvRelease
+	episodes  []uint32
+	tvdb      uint32
+	tmdbTV    uint32
 	userID    uint32
 	movieID   ResourceID
 	release   SearchResult
@@ -102,6 +108,13 @@ type mcpQueueItem struct {
 func (s *Server) MediaMCPHandler() http.Handler {
 	server := mcp.NewServer(&mcp.Implementation{Name: "streamline-media"}, nil)
 	choices := &releaseChoices{entries: make(map[string]releaseChoice)}
+	s.registerMCPMovies(server)
+	s.registerMCPSeries(server)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "download_status",
+		Description: "Look up a download_id even after it leaves the active queue. For imported movies, check whether Jellyfin can play a library file.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, s.mcpDownloadStatus)
 	nonDestructive := false
 	server.AddResource(&mcp.Resource{
 		URI: releasePickerURI, Name: "Release picker", MIMEType: appMIME,
@@ -116,9 +129,9 @@ func (s *Server) MediaMCPHandler() http.Handler {
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		Meta:        mcp.Meta{"ui": map[string]any{"resourceUri": releasePickerURI}},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpMovieInput) (*mcp.CallToolResult, any, error) {
-		response, err := s.SearchMovie(ctx, SearchMovieRequestObject{Id: input.MovieID})
+		response, err := s.SearchMovie(indexer.WithUncategorizedMovies(ctx), SearchMovieRequestObject{Id: input.MovieID})
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, errors.New("release search failed, check the indexers")
 		}
 		results, ok := response.(SearchMovie200JSONResponse)
 		if !ok {
@@ -134,6 +147,9 @@ func (s *Server) MediaMCPHandler() http.Handler {
 				userID: auth.ClaimsFromContext(ctx).UserID, movieID: input.MovieID, release: result,
 			}, now)
 			if !ok {
+				if len(options) == 0 {
+					return nil, nil, errors.New("too many pending choices, try again in ten minutes")
+				}
 				break
 			}
 			options = append(options, mcpReleaseOption{
@@ -158,20 +174,26 @@ func (s *Server) MediaMCPHandler() http.Handler {
 		if !ok || !validMCPRelease(choice.release) {
 			return nil, nil, errors.New("release choice is invalid, expired or already used; search again")
 		}
-		response, err := s.GrabMovieRelease(ctx, GrabMovieReleaseRequestObject{
-			Id: choice.movieID, Body: &choice.release,
-		})
+		movie, err := s.movies.Get(ctx, choice.movieID)
+		if err != nil || movie == nil {
+			return nil, nil, errors.New("movie is no longer available")
+		}
+		release, err := toIndexerResult(&choice.release)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, errors.New("release link unavailable, search again")
 		}
-		switch result := response.(type) {
-		case GrabMovieRelease202JSONResponse:
-			return mcpMediaResult(result)
-		case GrabMovieRelease422JSONResponse:
-			return nil, nil, errors.New(result.Message)
-		default:
-			return nil, nil, errors.New("Streamline could not dispatch the selected release")
+		record, err := s.downloads.GrabLimited(ctx, release, movie.ID, maxMCPRelease)
+		switch {
+		case errors.Is(err, download.ErrPayloadSize):
+			return nil, nil, errors.New("cannot verify a payload of at most 10 GB, choose another release")
+		case errors.Is(err, download.ErrTorrentAlreadyExists):
+			return nil, nil, errors.New("release already exists in the download client")
+		case err != nil:
+			return nil, nil, errors.New("Streamline could not dispatch the selected release, check the download client")
 		}
+		return mcpMediaResult(map[string]any{
+			"movie_id": movie.ID, "download_id": record.ID, "dispatched_at": time.Now().UTC(),
+		})
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "download_queue",

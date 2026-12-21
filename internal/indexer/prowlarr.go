@@ -143,6 +143,14 @@ func prowlarrQuery(params SearchParams) string {
 	return b.String()
 }
 
+type manualMovieSearchKey struct{}
+
+// WithUncategorizedMovies includes trackers such as RuTor that report every
+// hit as Other. Use only for interactive, explicitly confirmed movie picks.
+func WithUncategorizedMovies(ctx context.Context) context.Context {
+	return context.WithValue(ctx, manualMovieSearchKey{}, true)
+}
+
 func (p *Prowlarr) Search(
 	ctx context.Context,
 	params SearchParams,
@@ -164,6 +172,10 @@ func (p *Prowlarr) Search(
 	// children, so the root is the useful granularity.
 	for _, cat := range newznabCategory(params.Kind) {
 		q.Add("categories", cat)
+	}
+
+	if params.Kind == KindMovie && ctx.Value(manualMovieSearchKey{}) == true {
+		q.Add("categories", "8000")
 	}
 
 	var releases []prowlarrRelease

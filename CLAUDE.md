@@ -36,7 +36,7 @@ Svelte 5 SPA in `web/app/` (TypeScript everywhere), Routify v3 file-routing over
 - `otel.SetErrorHandler` routes SDK export failures into the stderr handler **only** — never the full handler, or a failing log exporter is fed its own error records.
 
 ## HTTP Routes
-- `/api/v1/mcp` — optional Streamable HTTP for account-backed admins. Reuses REST handlers and embeds the release picker. See [Media MCP](docs/wiki/Media-MCP.md).
+- `/api/v1/mcp` — optional Streamable HTTP for account-backed admins. New movie registrations start unmonitored. The embedded picker uses single-use release IDs. GrabLimited verifies the 10 GB cap against the submitted torrent bytes. download_status reads history and checks Jellyfin by TMDB ID and mapped media path. See [Media MCP](docs/wiki/Media-MCP.md).
 - `/health` — pre-auth bare JSON endpoint (NOT in OpenAPI), for k8s probes + load balancers. Registered in `internal/server/server.go`.
 - `/api/docs` — Scalar UI shell (`web.Handler.APIDocs`). `/api/v1/openapi.yaml` — embedded spec. REST API mounted via `restapi.Mount`.
 - SPA fallback: `s.router.NotFound` → `web.Handler.SPAShell`, which writes the embedded `web/app/index.html` for every non-API, non-static path; Routify owns client-side routing incl. its own 404. Static assets served at `/static/*` from `fs.Sub(web.Assets, "static")` (wired in `web.Mount`), text ones gzipped; a file linked with `?v=<hash>` and every SPA chunk under `dist/chunks/` (named after its content) is `immutable`, anything else revalidates by ETag.

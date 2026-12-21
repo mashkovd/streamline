@@ -31,3 +31,21 @@ The movie release tool SHALL link to an embedded MCP Apps resource and include t
 #### Scenario: Chat with MCP Apps support
 - **WHEN** the chat host loads the resource
 - **THEN** it can display release choices and call the selection tool on a user click
+
+### Requirement: Movie registration
+The server SHALL resolve titles and require separate confirmation for registration and dispatch.
+
+#### Scenario: Register a new title
+- **WHEN** the user confirms a TMDB movie
+- **THEN** the server returns a library ID and disables monitoring on creation, preserving any existing movie's settings
+
+#### Scenario: Misreported payload
+- **WHEN** the selected torrent metadata is unavailable or its file sizes exceed 10,000,000,000 bytes
+- **THEN** the server refuses dispatch before adding the torrent to a client
+
+### Requirement: Follow completed downloads
+The server SHALL expose retained download history by download ID.
+
+#### Scenario: Jellyfin is still scanning
+- **WHEN** import has completed but Jellyfin has no playable source matching the TMDB ID and a registered media path
+- **THEN** the tool reports the import separately and does not claim playback readiness

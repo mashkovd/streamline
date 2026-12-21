@@ -1,11 +1,22 @@
 # Media MCP
 
-Enable `server.media_mcp_enabled: true` in the configuration file and restart Streamline. Connect a Streamable HTTP client to `/api/v1/mcp` with an administrator's full-scope `X-API-Key` or authenticated Bearer session. The endpoint requires an account-backed administrator even when Streamline uses trusted-network mode.
+Set `server.media_mcp_enabled: true` in the configuration file and restart Streamline. Connect a Streamable HTTP client to `/api/v1/mcp` with an administrator's full-scope `X-API-Key` or authenticated Bearer session. The endpoint requires an account-backed administrator even in trusted-network mode. Keep credentials in the client’s secret store.
 
-- `search_movie_releases` lists options for a movie already in the library. It omits results rejected by the quality profile, those with unknown size and those reported to be over 10 GB.
-- `start_movie_download` starts a confirmed option by its short-lived choice ID.
-- `download_queue` and `control_download` report queue state and pause or resume one job.
+## Choose a movie
 
-The release search returns structured options and text. MCP Apps clients can also request the bundled HTML picker. The picker sends the selected ID through the client's MCP connection, so it needs no credentials of its own.
+1. Call `search_movie_titles` with `query` and an optional `year`. TMDB supplies the titles. A result with `movie_id` is already in the library.
+2. For a new title, show the title and year and ask before adding it. Call `add_movie_to_library` with `tmdb_id` and `confirm: true`. It returns the library’s `movie_id`. The new movie starts with monitoring off so scheduled searches cannot choose a release. Adding an existing title preserves its settings.
+3. Call `search_movie_releases` with `movie_id`. For interactive movie searches, Prowlarr also queries Other (8000) to include trackers that omit movie categories. Check the title and year before choosing. The picker and the text fallback show up to 15 eligible results. Quality rejections, unknown sizes and sizes above 10,000,000,000 bytes are omitted.
+4. Only after the user chooses a release, call `start_movie_download` with the option’s `id` as `choice_id` and `confirm: true`. The embedded MCP App does this on click through the host. IDs belong to one account, expire after ten minutes, and are consumed even if dispatch fails. Search again for a fresh ID.
 
-This version uses a stateless MCP connection. A download runs in Streamline's download manager as usual, including after the chat disconnects. Use the queue tool to check progress.
+The download manager checks the selected torrent’s metadata before admission and sends the same bytes to the client. A magnet requires a client that can fetch metadata before adding the torrent. If that fails, choose a release with a torrent file. The 10 GB limit applies to MCP dispatch. Normal automatic searches and manual grabs outside MCP use their own settings.
+
+## Follow a download
+
+Keep the returned `download_id`. The transfer runs independently of the chat.
+
+- `download_queue` shows active items. Call `control_download` with an item’s `id` and `action` set to `pause` or `resume`.
+- `download_status` takes `download_id` and reads the persisted record until history is pruned. It can report a hold, failure or completed import after the item leaves the queue. Review a held import in Streamline.
+- For a completed import, `jellyfin: ready` means at least one enabled Jellyfin server reports a playable source with the matching TMDB ID and a mapped library file path. This checks movie availability across its editions. `not_ready` means no match yet, `unknown` indicates a lookup failure, `not_configured` means no enabled Jellyfin server, and `not_applicable` means the record has no movie.
+
+The endpoint is stateless. Poll for status. It does not send chat notifications. For imports to another volume, use `library.import_mode: copy` to keep the source available for seeding. A hard link needs both directories on the same filesystem.

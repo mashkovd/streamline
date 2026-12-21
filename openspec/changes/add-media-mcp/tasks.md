@@ -7,8 +7,12 @@
 
 ## 2. End-to-end acceptance
 
-- [ ] Resolve new titles and confirm library registration before browsing releases.
-- [ ] Validate strict payload sizing and the MCP App in a real chat host.
-- [ ] Exercise download, pause, resume and cross-volume import with a lawful fixture on Intel macOS.
-- [ ] Confirm Jellyfin readiness and deliver a durable completion notification. Reassess the need for subscriptions or MCP Tasks.
-- [ ] Verify against the intended upstream base, run relevant CI and prepare the upstream PR.
+- [x] Resolve new titles and confirm unmonitored library registration before browsing releases.
+- [x] Validate strict payload sizing, including metadata prefetch failure and multi-file totals.
+- [x] Exercise download, pause, resume and cross-volume copy with a generated video on Intel macOS. Verify the source remains available.
+- [x] Check the embedded picker in a sandboxed browser frame with a simulated host.
+- [x] Look up retained download history and verify movie readiness against a Jellyfin fixture.
+- [ ] Validate the MCP App in a real chat host.
+- [ ] Verify playback against the intended Jellyfin instance and deliver durable completion notifications. Reassess subscriptions or MCP Tasks.
+- [x] Exercise the MCP tests on upstream main at e8ddbfa with the dependency conflict resolved.
+- [ ] Run full CI and validate the remaining integrations before opening the upstream PR.

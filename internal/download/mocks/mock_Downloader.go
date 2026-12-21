@@ -552,6 +552,86 @@ func (_c *MockDownloader_GrabEpisode_Call) RunAndReturn(run func(ctx context.Con
 	return _c
 }
 
+// GrabLimited provides a mock function for the type MockDownloader
+func (_mock *MockDownloader) GrabLimited(ctx context.Context, result indexer.SearchResult, movieID uint32, limit int64) (*ent.DownloadRecord, error) {
+	ret := _mock.Called(ctx, result, movieID, limit)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GrabLimited")
+	}
+
+	var r0 *ent.DownloadRecord
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, indexer.SearchResult, uint32, int64) (*ent.DownloadRecord, error)); ok {
+		return returnFunc(ctx, result, movieID, limit)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, indexer.SearchResult, uint32, int64) *ent.DownloadRecord); ok {
+		r0 = returnFunc(ctx, result, movieID, limit)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*ent.DownloadRecord)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, indexer.SearchResult, uint32, int64) error); ok {
+		r1 = returnFunc(ctx, result, movieID, limit)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockDownloader_GrabLimited_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GrabLimited'
+type MockDownloader_GrabLimited_Call struct {
+	*mock.Call
+}
+
+// GrabLimited is a helper method to define mock.On call
+//   - ctx context.Context
+//   - result indexer.SearchResult
+//   - movieID uint32
+//   - limit int64
+func (_e *MockDownloader_Expecter) GrabLimited(ctx any, result any, movieID any, limit any) *MockDownloader_GrabLimited_Call {
+	return &MockDownloader_GrabLimited_Call{Call: _e.mock.On("GrabLimited", ctx, result, movieID, limit)}
+}
+
+func (_c *MockDownloader_GrabLimited_Call) Run(run func(ctx context.Context, result indexer.SearchResult, movieID uint32, limit int64)) *MockDownloader_GrabLimited_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 indexer.SearchResult
+		if args[1] != nil {
+			arg1 = args[1].(indexer.SearchResult)
+		}
+		var arg2 uint32
+		if args[2] != nil {
+			arg2 = args[2].(uint32)
+		}
+		var arg3 int64
+		if args[3] != nil {
+			arg3 = args[3].(int64)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *MockDownloader_GrabLimited_Call) Return(downloadRecord *ent.DownloadRecord, err error) *MockDownloader_GrabLimited_Call {
+	_c.Call.Return(downloadRecord, err)
+	return _c
+}
+
+func (_c *MockDownloader_GrabLimited_Call) RunAndReturn(run func(ctx context.Context, result indexer.SearchResult, movieID uint32, limit int64) (*ent.DownloadRecord, error)) *MockDownloader_GrabLimited_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ListTorrentFiles provides a mock function for the type MockDownloader
 func (_mock *MockDownloader) ListTorrentFiles(ctx context.Context, downloadClientName string, torrentHash string) ([]download.TorrentFile, error) {
 	ret := _mock.Called(ctx, downloadClientName, torrentHash)
