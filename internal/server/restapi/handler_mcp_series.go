@@ -11,6 +11,7 @@ import (
 	"github.com/datahearth/streamline/internal/indexer"
 	"github.com/datahearth/streamline/internal/metadata"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -332,6 +333,23 @@ func (s *Server) registerMCPSeries(server *mcp.Server) {
 		if err != nil || rec == nil {
 			return nil, nil, errors.New("dispatch unconfirmed, check the queue before any further action")
 		}
+		s.markGrabbedEpisodes(ctx, c.episodes)
 		return mcpMediaResult(map[string]any{"series_id": show.ID, "season": c.tv.Season, "episode": c.tv.Episode, "download_id": rec.ID, "dispatched_at": time.Now().UTC()})
 	})
+}
+
+// markGrabbedEpisodes moves the episodes a TV grab was made for to
+// "downloading": GrabTVLimited leaves that to its caller, and an episode left
+// on "wanted" is offered for a second grab and passed over by every later
+// transition of the download. The client holds the torrent by now, so the marks
+// are written whether or not ctx has ended, as the record was.
+func (s *Server) markGrabbedEpisodes(ctx context.Context, ids []uint32) {
+	mark, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	for _, id := range ids {
+		if _, err := s.store.MarkEpisodeDownloading(mark, id); err != nil {
+			slog.WarnContext(ctx, "grab series over mcp: mark downloading failed",
+				"episode.id", id, "error", err)
+		}
+	}
 }
