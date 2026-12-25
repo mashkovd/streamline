@@ -133,6 +133,13 @@ var _ = Describe("Media MCP", Label("unit", "server", "media-mcp"), func() {
 		Expect(registered.Content[0].(*mcp.TextContent).Text).To(ContainSubstring(`"movie_id":9`))
 	})
 
+	It("leaves out a release blocked for the title", func() {
+		release := SearchResult{Title: "Rel.A", Size: 1}
+		Expect(validMCPRelease(release)).To(BeTrue())
+		release.BlockedAt = new(time.Now())
+		Expect(validMCPRelease(release)).To(BeFalse())
+	})
+
 	It("offers only eligible results and dispatches the confirmed choice once", func(ctx SpecContext) {
 		app := newAPIKeyApp()
 		movie := &ent.Movie{ID: 5, Title: "Test Movie", TmdbID: 550}

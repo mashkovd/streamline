@@ -237,8 +237,11 @@ func (s *Server) MediaMCPHandler() http.Handler {
 	})
 }
 
+// validMCPRelease also drops a release blocked for the title: the web search
+// shows those with a badge, and an MCP option has no field to warn with.
 func validMCPRelease(release SearchResult) bool {
 	return release.Size > 0 && release.Size <= maxMCPRelease &&
+		release.BlockedAt == nil &&
 		(release.Rejected == nil || !*release.Rejected)
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"github.com/datahearth/streamline/ent"
+	"github.com/datahearth/streamline/ent/downloadrecord"
 	"github.com/datahearth/streamline/ent/episode"
 	"github.com/datahearth/streamline/internal/auth"
 	"github.com/datahearth/streamline/internal/download"
@@ -315,7 +316,13 @@ func (s *Server) registerMCPSeries(server *mcp.Server) {
 		if err != nil {
 			return nil, nil, errTV
 		}
-		rec, err := grab.GrabTVLimited(ctx, release, c.episodes, maxMCPRelease)
+		// The record is filed under one episode whatever the release covers;
+		// the queue, the history and a stalled replacement read its scope.
+		scope := downloadrecord.ScopeSeason
+		if c.tv.Episode > 0 {
+			scope = downloadrecord.ScopeEpisode
+		}
+		rec, err := grab.GrabTVLimited(download.Scoped(ctx, scope), release, c.episodes, maxMCPRelease)
 		if errors.Is(err, download.ErrPayloadSize) {
 			return nil, nil, errors.New("cannot verify payload within 10 GB")
 		}
