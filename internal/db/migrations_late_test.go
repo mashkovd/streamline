@@ -295,19 +295,22 @@ var _ = Describe("late migrations", Label("integration", "db"), func() {
 		expectForkUpgraded(db)
 	})
 
-	It("backs up an official database whose only missing file is the fork's", func() {
-		db := open()
-		latest, err := LatestSchemaVersion()
-		Expect(err).NotTo(HaveOccurred())
-		migrateTo(db, upstream(), latest)
-		before := schema(db)
+	It(
+		"backs up an official database whose only missing file is the fork's",
+		func() {
+			db := open()
+			latest, err := LatestSchemaVersion()
+			Expect(err).NotTo(HaveOccurred())
+			migrateTo(db, upstream(), latest)
+			before := schema(db)
 
-		Expect(runMigrations(ctx, db, func(_ context.Context, from uint) error {
-			Expect(from).To(Equal(latest))
-			return errors.New("disk full")
-		})).To(MatchError("disk full"))
-		Expect(schema(db)).To(Equal(before))
-	})
+			Expect(runMigrations(ctx, db, func(_ context.Context, from uint) error {
+				Expect(from).To(Equal(latest))
+				return errors.New("disk full")
+			})).To(MatchError("disk full"))
+			Expect(schema(db)).To(Equal(before))
+		},
+	)
 
 	It("leaves an upgraded database that can go all the way down", func() {
 		db := open()

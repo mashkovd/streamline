@@ -212,7 +212,7 @@ func applyLateMigrations(
 	if err != nil {
 		return fmt.Errorf("begin late migrations: %w", err)
 	}
-	defer tx.Rollback() //nolint:errcheck // no-op once committed
+	defer tx.Rollback()
 	for _, v := range versions {
 		r, name, err := src.ReadUp(v)
 		if err != nil {

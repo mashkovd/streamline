@@ -31,7 +31,7 @@ func (g *scopeGrabber) GrabTVLimited(
 	_ int64,
 ) (*ent.DownloadRecord, error) {
 	g.scope, g.ids, g.automatic = download.ScopeOf(ctx), ids, download.IsAutomatic(ctx)
-	return &ent.DownloadRecord{ID: 3}, nil
+	return &ent.DownloadRecord{ID: 3}, ctx.Err()
 }
 
 var _ = Describe("Series MCP", Label("unit", "media-mcp"), func() {
