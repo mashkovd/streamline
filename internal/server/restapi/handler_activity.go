@@ -6,12 +6,14 @@ import (
 	"log/slog"
 	"strings"
 
-	"github.com/datahearth/streamline/internal/db"
-
 	"github.com/datahearth/streamline/ent"
 	"github.com/datahearth/streamline/ent/downloadrecord"
+	"github.com/datahearth/streamline/internal/db"
 	"github.com/datahearth/streamline/internal/download"
+	"github.com/datahearth/streamline/internal/failover"
 	"github.com/datahearth/streamline/internal/importer"
+	"github.com/datahearth/streamline/internal/media/book"
+	"github.com/datahearth/streamline/internal/media/music"
 )
 
 func (s *Server) GetDownloadQueue(
@@ -43,7 +45,8 @@ func (s *Server) CancelQueueItem(
 			ForbiddenJSONResponse: notAdminResp,
 		}, nil
 	}
-	if err := s.downloads.CancelQueueItem(ctx, request.Id); err != nil {
+	blocklist := request.Params.Blocklist != nil && *request.Params.Blocklist
+	if err := s.downloads.CancelQueueItem(ctx, request.Id, blocklist); err != nil {
 		if ent.IsNotFound(err) {
 			return CancelQueueItem404JSONResponse{
 				NotFoundJSONResponse: errNotFound(err.Error()),
@@ -86,6 +89,57 @@ func (s *Server) PauseQueueItem(
 		return nil, err
 	}
 	return PauseQueueItem204Response{}, nil
+}
+
+// replaceConflicts are the refusals of a replacement that say something about
+// the download itself. The SPA words each from its code.
+var replaceConflicts = []struct {
+	err  error
+	code string
+}{
+	{failover.ErrBusy, "replace_busy"},
+	{failover.ErrNotReplaceable, "not_replaceable"},
+	{db.ErrNotDownloading, "not_replaceable"},
+	{download.ErrStillDownloading, "still_downloading"},
+}
+
+// ReplaceQueueItem swaps a download for the best other release of its title.
+func (s *Server) ReplaceQueueItem(
+	ctx context.Context,
+	request ReplaceQueueItemRequestObject,
+) (ReplaceQueueItemResponseObject, error) {
+	if err := requireAdmin(ctx); err != nil {
+		return ReplaceQueueItem403JSONResponse{
+			ForbiddenJSONResponse: notAdminResp,
+		}, nil
+	}
+	rec, err := s.replacer.Replace(ctx, request.Id)
+	if err == nil {
+		return ReplaceQueueItem200JSONResponse{ReplacedDownloadJSONResponse{
+			Id: rec.ID, Title: rec.Title,
+		}}, nil
+	}
+	for _, c := range replaceConflicts {
+		if errors.Is(err, c.err) {
+			return ReplaceQueueItem409JSONResponse{
+				ConflictJSONResponse{Message: c.err.Error(), Code: &c.code},
+			}, nil
+		}
+	}
+	switch {
+	case errors.Is(err, failover.ErrNoOtherRelease):
+		code := "no_other_release"
+		return ReplaceQueueItem422JSONResponse{
+			UnprocessableEntityJSONResponse{Message: err.Error(), Code: &code},
+		}, nil
+	case errors.Is(err, music.ErrNoQualityProfile),
+		errors.Is(err, book.ErrNoQualityProfile):
+		return ReplaceQueueItem422JSONResponse{errNoQualityProfile(err.Error())}, nil
+	case errors.Is(err, download.ErrNoSpace),
+		errors.Is(err, download.ErrClientFull):
+		return ReplaceQueueItem422JSONResponse{errGrabRejected(err.Error())}, nil
+	}
+	return nil, err
 }
 
 func (s *Server) ResumeQueueItem(
@@ -174,6 +228,14 @@ func (s *Server) DeleteHistoryItem(
 	return DeleteHistoryItem204Response{}, nil
 }
 
+// retryable reports whether an import of the failed record could run again. A
+// rejected release's files went with its torrent, and a record that failed
+// before its download finished never had any.
+func retryable(rec *ent.DownloadRecord) bool {
+	return rec.Status == downloadrecord.StatusFailed &&
+		!rec.Rejected && rec.SavePath != ""
+}
+
 // RetryFailedImport hands a terminally-failed record back to the importer.
 // Nothing else can: resolve only accepts a held record and the importer's scan
 // only picks up records already importing, so without this a record that
@@ -200,6 +262,20 @@ func (s *Server) RetryFailedImport(
 	if rec.Status != downloadrecord.StatusFailed {
 		return RetryFailedImport409JSONResponse{
 			ConflictJSONResponse: errConflict("download record has not failed"),
+		}, nil
+	}
+	if rec.Rejected {
+		return RetryFailedImport409JSONResponse{
+			ConflictJSONResponse: errConflict(
+				"this release is blocked; allow it first",
+			),
+		}, nil
+	}
+	if !retryable(rec) {
+		return RetryFailedImport409JSONResponse{
+			ConflictJSONResponse: errConflict(
+				"the download's files are gone; search for the title again",
+			),
 		}, nil
 	}
 	if err := s.store.RetryFailedDownloadRecord(ctx, rec.ID); err != nil {
@@ -243,10 +319,10 @@ func (s *Server) ClearCompletedHistory(
 }
 
 // ResolveHeldDownload releases a download held by import verification. import
-// re-runs the import with verification bypassed (refused on a hold for the
-// payload's location, which releases itself); regrab and delete both remove
-// the torrent with its files, differing only in whether the media goes back to
-// wanted for another search.
+// re-runs the import with verification bypassed and reverify with it on (both
+// refused on a hold for the payload's location, which releases itself); regrab
+// and delete both remove the torrent with its files, differing only in whether
+// the media goes back to wanted for another search.
 func (s *Server) ResolveHeldDownload(
 	ctx context.Context,
 	request ResolveHeldDownloadRequestObject,
@@ -261,12 +337,22 @@ func (s *Server) ResolveHeldDownload(
 	// function is the destructive one.
 	switch request.Body.Action {
 	case ResolveHeldRequestActionImport,
+		ResolveHeldRequestActionReverify,
 		ResolveHeldRequestActionRegrab,
 		ResolveHeldRequestActionDelete:
 	default:
 		return ResolveHeldDownload400JSONResponse{
 			BadRequestJSONResponse: errBadRequest(
-				"action must be one of import, regrab, delete",
+				"action must be one of import, reverify, regrab, delete",
+			),
+		}, nil
+	}
+	if request.Body.Action == ResolveHeldRequestActionReverify &&
+		(request.Body.TrackAssignments != nil ||
+			request.Body.FolderAssignments != nil) {
+		return ResolveHeldDownload400JSONResponse{
+			BadRequestJSONResponse: errBadRequest(
+				"track_assignments and folder_assignments go with import only",
 			),
 		}, nil
 	}
@@ -281,39 +367,72 @@ func (s *Server) ResolveHeldDownload(
 		return nil, err
 	}
 	if rec.Status != downloadrecord.StatusHeld {
+		return notHeldAnymore(), nil
+	}
+
+	// A location hold has no files to import or check: the download monitor
+	// releases it on the first tick that finds the payload, and an import
+	// started now would spend every attempt on the path that is missing.
+	if (request.Body.Action == ResolveHeldRequestActionImport ||
+		request.Body.Action == ResolveHeldRequestActionReverify) &&
+		download.IsLocationHold(rec) {
 		return ResolveHeldDownload409JSONResponse{
-			ConflictJSONResponse: errConflict("download record is not held"),
+			ConflictJSONResponse: errConflict(
+				"the download's files were not found; it imports once " +
+					"they are at the expected or the client's path",
+			),
 		}, nil
 	}
 
-	if request.Body.Action == ResolveHeldRequestActionImport {
-		// A location hold has no files to import as-is: the download monitor
-		// releases it on the first tick that finds the payload, and an import
-		// started now would spend every attempt on the path that is missing.
-		if download.IsLocationHold(rec) {
+	if request.Body.Action == ResolveHeldRequestActionReverify {
+		err := s.reverifier.Reverify(ctx, rec)
+		if errors.Is(err, importer.ErrProbeUnavailable) ||
+			errors.Is(err, importer.ErrProbeFailed) ||
+			errors.Is(err, importer.ErrPayloadGone) ||
+			errors.Is(err, importer.ErrNotHeld) {
 			return ResolveHeldDownload409JSONResponse{
-				ConflictJSONResponse: errConflict(
-					"the download's files were not found; it imports once " +
-						"they are at the expected or the client's path",
-				),
+				ConflictJSONResponse: errConflict(err.Error()),
 			}, nil
 		}
+		if err != nil {
+			return nil, err
+		}
+		return ResolveHeldDownload204Response{}, nil
+	}
+
+	if request.Body.Action == ResolveHeldRequestActionImport {
 		tracks, folders, resp, err := s.heldAssignments(ctx, rec.ID, request.Body)
 		if resp != nil || err != nil {
 			return resp, err
 		}
-		if err := s.store.ReleaseHeldDownloadRecord(
-			ctx,
-			rec.ID,
-			tracks,
-			folders,
-		); err != nil {
+		err = s.store.ReleaseHeldDownloadRecord(ctx, rec.ID, tracks, folders)
+		if ent.IsNotFound(err) {
+			return notHeldAnymore(), nil
+		}
+		if err != nil {
 			return nil, err
 		}
 		s.importer.Enqueue(rec.ID)
 		return ResolveHeldDownload204Response{}, nil
 	}
 
+	// The record is claimed before its files go: the boot pass may have sent
+	// it back to the importer since it was read, and its payload must stay
+	// for that import.
+	requeue := request.Body.Action == ResolveHeldRequestActionRegrab
+	reason := "rejected by user"
+	if requeue {
+		reason = "rejected by user (re-grab)"
+	}
+	err = s.store.FailHeldDownloadRecord(
+		ctx, rec.ID, downloadrecord.RejectedReasonHeld, reason, requeue,
+	)
+	if ent.IsNotFound(err) {
+		return notHeldAnymore(), nil
+	}
+	if err != nil {
+		return nil, err
+	}
 	if rec.TorrentHash != "" {
 		if err := s.downloads.RemoveTorrent(
 			ctx, rec.DownloadClientName, rec.TorrentHash, true,
@@ -322,17 +441,15 @@ func (s *Server) ResolveHeldDownload(
 				"hash", rec.TorrentHash, "error", err)
 		}
 	}
-	requeue := request.Body.Action == ResolveHeldRequestActionRegrab
-	reason := "rejected by user"
-	if requeue {
-		reason = "rejected by user (re-grab)"
-	}
-	if err := s.store.FailHeldDownloadRecord(
-		ctx, rec.ID, reason, requeue,
-	); err != nil {
-		return nil, err
-	}
 	return ResolveHeldDownload204Response{}, nil
+}
+
+// notHeldAnymore answers a resolve for a record that is not held, or that
+// moved on between its read and its write.
+func notHeldAnymore() ResolveHeldDownload409JSONResponse {
+	return ResolveHeldDownload409JSONResponse{
+		ConflictJSONResponse: errConflict("download record is not held"),
+	}
 }
 
 // heldAssignments validates a resolve's chosen tracks and folders against the

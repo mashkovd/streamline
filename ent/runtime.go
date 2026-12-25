@@ -17,6 +17,7 @@ import (
 	"github.com/datahearth/streamline/ent/credit"
 	"github.com/datahearth/streamline/ent/downloadrecord"
 	"github.com/datahearth/streamline/ent/episode"
+	"github.com/datahearth/streamline/ent/fileremoval"
 	"github.com/datahearth/streamline/ent/importscan"
 	"github.com/datahearth/streamline/ent/importscanalbum"
 	"github.com/datahearth/streamline/ent/importscanbook"
@@ -36,6 +37,7 @@ import (
 	"github.com/datahearth/streamline/ent/schema"
 	"github.com/datahearth/streamline/ent/season"
 	"github.com/datahearth/streamline/ent/session"
+	"github.com/datahearth/streamline/ent/titletorrentremoval"
 	"github.com/datahearth/streamline/ent/torrentdataremoval"
 	"github.com/datahearth/streamline/ent/torrentsession"
 	"github.com/datahearth/streamline/ent/track"
@@ -79,16 +81,20 @@ func init() {
 	albumDescMonitorPinned := albumFields[12].Descriptor()
 	// album.DefaultMonitorPinned holds the default value on creation for the monitor_pinned field.
 	album.DefaultMonitorPinned = albumDescMonitorPinned.Default.(bool)
+	// albumDescTracksPicked is the schema descriptor for tracks_picked field.
+	albumDescTracksPicked := albumFields[13].Descriptor()
+	// album.DefaultTracksPicked holds the default value on creation for the tracks_picked field.
+	album.DefaultTracksPicked = albumDescTracksPicked.Default.(bool)
 	// albumDescTagsManaged is the schema descriptor for tags_managed field.
-	albumDescTagsManaged := albumFields[13].Descriptor()
+	albumDescTagsManaged := albumFields[14].Descriptor()
 	// album.DefaultTagsManaged holds the default value on creation for the tags_managed field.
 	album.DefaultTagsManaged = albumDescTagsManaged.Default.(bool)
 	// albumDescGrabFailures is the schema descriptor for grab_failures field.
-	albumDescGrabFailures := albumFields[16].Descriptor()
+	albumDescGrabFailures := albumFields[17].Descriptor()
 	// album.DefaultGrabFailures holds the default value on creation for the grab_failures field.
 	album.DefaultGrabFailures = albumDescGrabFailures.Default.(uint8)
 	// albumDescCreditsVersion is the schema descriptor for credits_version field.
-	albumDescCreditsVersion := albumFields[27].Descriptor()
+	albumDescCreditsVersion := albumFields[28].Descriptor()
 	// album.DefaultCreditsVersion holds the default value on creation for the credits_version field.
 	album.DefaultCreditsVersion = albumDescCreditsVersion.Default.(uint8)
 	apikeyMixin := schema.ApiKey{}.Mixin()
@@ -338,17 +344,33 @@ func init() {
 	// downloadrecord.DefaultImportAttempts holds the default value on creation for the import_attempts field.
 	downloadrecord.DefaultImportAttempts = downloadrecordDescImportAttempts.Default.(uint8)
 	// downloadrecordDescVerificationBypassed is the schema descriptor for verification_bypassed field.
-	downloadrecordDescVerificationBypassed := downloadrecordFields[14].Descriptor()
+	downloadrecordDescVerificationBypassed := downloadrecordFields[16].Descriptor()
 	// downloadrecord.DefaultVerificationBypassed holds the default value on creation for the verification_bypassed field.
 	downloadrecord.DefaultVerificationBypassed = downloadrecordDescVerificationBypassed.Default.(bool)
 	// downloadrecordDescRejected is the schema descriptor for rejected field.
-	downloadrecordDescRejected := downloadrecordFields[21].Descriptor()
+	downloadrecordDescRejected := downloadrecordFields[24].Descriptor()
 	// downloadrecord.DefaultRejected holds the default value on creation for the rejected field.
 	downloadrecord.DefaultRejected = downloadrecordDescRejected.Default.(bool)
 	// downloadrecordDescUploaded is the schema descriptor for uploaded field.
-	downloadrecordDescUploaded := downloadrecordFields[22].Descriptor()
+	downloadrecordDescUploaded := downloadrecordFields[27].Descriptor()
 	// downloadrecord.DefaultUploaded holds the default value on creation for the uploaded field.
 	downloadrecord.DefaultUploaded = downloadrecordDescUploaded.Default.(bool)
+	// downloadrecordDescProgressBytes is the schema descriptor for progress_bytes field.
+	downloadrecordDescProgressBytes := downloadrecordFields[28].Descriptor()
+	// downloadrecord.DefaultProgressBytes holds the default value on creation for the progress_bytes field.
+	downloadrecord.DefaultProgressBytes = downloadrecordDescProgressBytes.Default.(int64)
+	// downloadrecordDescIdleSeconds is the schema descriptor for idle_seconds field.
+	downloadrecordDescIdleSeconds := downloadrecordFields[29].Descriptor()
+	// downloadrecord.DefaultIdleSeconds holds the default value on creation for the idle_seconds field.
+	downloadrecord.DefaultIdleSeconds = downloadrecordDescIdleSeconds.Default.(uint32)
+	// downloadrecordDescAutomatic is the schema descriptor for automatic field.
+	downloadrecordDescAutomatic := downloadrecordFields[30].Descriptor()
+	// downloadrecord.DefaultAutomatic holds the default value on creation for the automatic field.
+	downloadrecord.DefaultAutomatic = downloadrecordDescAutomatic.Default.(bool)
+	// downloadrecordDescReplacements is the schema descriptor for replacements field.
+	downloadrecordDescReplacements := downloadrecordFields[31].Descriptor()
+	// downloadrecord.DefaultReplacements holds the default value on creation for the replacements field.
+	downloadrecord.DefaultReplacements = downloadrecordDescReplacements.Default.(uint8)
 	episodeMixin := schema.Episode{}.Mixin()
 	episodeMixinFields1 := episodeMixin[1].Fields()
 	_ = episodeMixinFields1
@@ -384,6 +406,25 @@ func init() {
 	episodeDescTvdbID := episodeFields[9].Descriptor()
 	// episode.DefaultTvdbID holds the default value on creation for the tvdb_id field.
 	episode.DefaultTvdbID = episodeDescTvdbID.Default.(uint32)
+	fileremovalMixin := schema.FileRemoval{}.Mixin()
+	fileremovalMixinFields1 := fileremovalMixin[1].Fields()
+	_ = fileremovalMixinFields1
+	fileremovalFields := schema.FileRemoval{}.Fields()
+	_ = fileremovalFields
+	// fileremovalDescCreateTime is the schema descriptor for create_time field.
+	fileremovalDescCreateTime := fileremovalMixinFields1[0].Descriptor()
+	// fileremoval.DefaultCreateTime holds the default value on creation for the create_time field.
+	fileremoval.DefaultCreateTime = fileremovalDescCreateTime.Default.(func() time.Time)
+	// fileremovalDescUpdateTime is the schema descriptor for update_time field.
+	fileremovalDescUpdateTime := fileremovalMixinFields1[1].Descriptor()
+	// fileremoval.DefaultUpdateTime holds the default value on creation for the update_time field.
+	fileremoval.DefaultUpdateTime = fileremovalDescUpdateTime.Default.(func() time.Time)
+	// fileremoval.UpdateDefaultUpdateTime holds the default value on update for the update_time field.
+	fileremoval.UpdateDefaultUpdateTime = fileremovalDescUpdateTime.UpdateDefault.(func() time.Time)
+	// fileremovalDescPath is the schema descriptor for path field.
+	fileremovalDescPath := fileremovalFields[0].Descriptor()
+	// fileremoval.PathValidator is a validator for the "path" field. It is called by the builders before save.
+	fileremoval.PathValidator = fileremovalDescPath.Validators[0].(func(string) error)
 	importscanMixin := schema.ImportScan{}.Mixin()
 	importscanMixinFields1 := importscanMixin[1].Fields()
 	_ = importscanMixinFields1
@@ -832,6 +873,37 @@ func init() {
 	tvshowDescRating := tvshowFields[16].Descriptor()
 	// tvshow.DefaultRating holds the default value on creation for the rating field.
 	tvshow.DefaultRating = tvshowDescRating.Default.(float64)
+	titletorrentremovalMixin := schema.TitleTorrentRemoval{}.Mixin()
+	titletorrentremovalMixinFields1 := titletorrentremovalMixin[1].Fields()
+	_ = titletorrentremovalMixinFields1
+	titletorrentremovalFields := schema.TitleTorrentRemoval{}.Fields()
+	_ = titletorrentremovalFields
+	// titletorrentremovalDescCreateTime is the schema descriptor for create_time field.
+	titletorrentremovalDescCreateTime := titletorrentremovalMixinFields1[0].Descriptor()
+	// titletorrentremoval.DefaultCreateTime holds the default value on creation for the create_time field.
+	titletorrentremoval.DefaultCreateTime = titletorrentremovalDescCreateTime.Default.(func() time.Time)
+	// titletorrentremovalDescUpdateTime is the schema descriptor for update_time field.
+	titletorrentremovalDescUpdateTime := titletorrentremovalMixinFields1[1].Descriptor()
+	// titletorrentremoval.DefaultUpdateTime holds the default value on creation for the update_time field.
+	titletorrentremoval.DefaultUpdateTime = titletorrentremovalDescUpdateTime.Default.(func() time.Time)
+	// titletorrentremoval.UpdateDefaultUpdateTime holds the default value on update for the update_time field.
+	titletorrentremoval.UpdateDefaultUpdateTime = titletorrentremovalDescUpdateTime.UpdateDefault.(func() time.Time)
+	// titletorrentremovalDescClient is the schema descriptor for client field.
+	titletorrentremovalDescClient := titletorrentremovalFields[0].Descriptor()
+	// titletorrentremoval.ClientValidator is a validator for the "client" field. It is called by the builders before save.
+	titletorrentremoval.ClientValidator = titletorrentremovalDescClient.Validators[0].(func(string) error)
+	// titletorrentremovalDescHash is the schema descriptor for hash field.
+	titletorrentremovalDescHash := titletorrentremovalFields[1].Descriptor()
+	// titletorrentremoval.HashValidator is a validator for the "hash" field. It is called by the builders before save.
+	titletorrentremoval.HashValidator = titletorrentremovalDescHash.Validators[0].(func(string) error)
+	// titletorrentremovalDescStalled is the schema descriptor for stalled field.
+	titletorrentremovalDescStalled := titletorrentremovalFields[2].Descriptor()
+	// titletorrentremoval.DefaultStalled holds the default value on creation for the stalled field.
+	titletorrentremoval.DefaultStalled = titletorrentremovalDescStalled.Default.(bool)
+	// titletorrentremovalDescByHand is the schema descriptor for by_hand field.
+	titletorrentremovalDescByHand := titletorrentremovalFields[3].Descriptor()
+	// titletorrentremoval.DefaultByHand holds the default value on creation for the by_hand field.
+	titletorrentremoval.DefaultByHand = titletorrentremovalDescByHand.Default.(bool)
 	torrentdataremovalMixin := schema.TorrentDataRemoval{}.Mixin()
 	torrentdataremovalMixinFields1 := torrentdataremovalMixin[1].Fields()
 	_ = torrentdataremovalMixinFields1
@@ -931,6 +1003,10 @@ func init() {
 	trackDescBonus := trackFields[7].Descriptor()
 	// track.DefaultBonus holds the default value on creation for the bonus field.
 	track.DefaultBonus = trackDescBonus.Default.(bool)
+	// trackDescMonitored is the schema descriptor for monitored field.
+	trackDescMonitored := trackFields[8].Descriptor()
+	// track.DefaultMonitored holds the default value on creation for the monitored field.
+	track.DefaultMonitored = trackDescMonitored.Default.(bool)
 	transcodejobMixin := schema.TranscodeJob{}.Mixin()
 	transcodejobMixinFields1 := transcodejobMixin[1].Fields()
 	_ = transcodejobMixinFields1

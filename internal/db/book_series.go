@@ -6,11 +6,15 @@ import (
 	"math"
 	"time"
 
+	entsql "entgo.io/ent/dialect/sql"
+
 	"github.com/datahearth/streamline/ent"
 	"github.com/datahearth/streamline/ent/book"
 	"github.com/datahearth/streamline/ent/bookcontribution"
 	"github.com/datahearth/streamline/ent/bookseries"
+	"github.com/datahearth/streamline/ent/mediaevent"
 	"github.com/datahearth/streamline/ent/mediafile"
+	"github.com/datahearth/streamline/ent/predicate"
 	"github.com/datahearth/streamline/internal/media/book/pick"
 )
 
@@ -93,6 +97,15 @@ func addVolumes(
 				u = u.SetQualityProfile(profile)
 			}
 			if err := u.Exec(ctx); err != nil {
+				return counts, err
+			}
+			// The book's own History rows now belong to the series' too.
+			if err := c.MediaEvent.Update().
+				Where(predicate.MediaEvent(
+					entsql.FieldEQ(mediaevent.BookColumn, cur.ID),
+				)).
+				SetBookSeriesRoot(seriesID).
+				Exec(ctx); err != nil {
 				return counts, err
 			}
 			counts.Adopted++
@@ -513,13 +526,21 @@ func (db *DB) SetSeriesEdition(
 // contributions cascade in the schema, and the volumes' download records
 // stay, settled in the same transaction (SettleOwnerlessRecords). People left
 // with no contribution go in it too; their ids are returned for poster
-// cleanup.
-func (db *DB) DeleteSeries(ctx context.Context, id uint32) ([]uint32, error) {
+// cleanup. stat is DeleteMovie's.
+func (db *DB) DeleteSeries(
+	ctx context.Context,
+	id uint32,
+	stat FileStat,
+) ([]uint32, error) {
 	tx, err := db.client.Tx(ctx)
 	if err != nil {
 		return nil, err
 	}
 	c := tx.Client()
+	if err := oweTitle(ctx, c, TitleBookSeries, id, stat); err != nil {
+		tx.Rollback()
+		return nil, err
+	}
 	if err := c.BookSeries.DeleteOneID(id).Exec(ctx); err != nil {
 		tx.Rollback()
 		return nil, err

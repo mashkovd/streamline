@@ -23,6 +23,14 @@ const (
 	FieldType = "type"
 	// FieldPayload holds the string denoting the payload field in the database.
 	FieldPayload = "payload"
+	// FieldArtistID holds the string denoting the artist_id field in the database.
+	FieldArtistID = "artist_events"
+	// FieldAlbumID holds the string denoting the album_id field in the database.
+	FieldAlbumID = "album_events"
+	// FieldSeriesRoot holds the string denoting the series_root field in the database.
+	FieldSeriesRoot = "series_root"
+	// FieldBookSeriesRoot holds the string denoting the book_series_root field in the database.
+	FieldBookSeriesRoot = "book_series_root"
 	// EdgeMovie holds the string denoting the movie edge name in mutations.
 	EdgeMovie = "movie"
 	// EdgeEpisode holds the string denoting the episode edge name in mutations.
@@ -97,13 +105,15 @@ var Columns = []string{
 	FieldUpdateTime,
 	FieldType,
 	FieldPayload,
+	FieldArtistID,
+	FieldAlbumID,
+	FieldSeriesRoot,
+	FieldBookSeriesRoot,
 }
 
 // ForeignKeys holds the SQL foreign-keys that are owned by the "media_events"
 // table and are not defined as standalone fields in the schema.
 var ForeignKeys = []string{
-	"album_events",
-	"artist_events",
 	"book_events",
 	"book_series_events",
 	"episode_events",
@@ -145,6 +155,7 @@ const (
 	TypeDownloadFailed      Type = "download_failed"
 	TypeDownloadCancelled   Type = "download_cancelled"
 	TypeGrabWidened         Type = "grab_widened"
+	TypeDownloadReplaced    Type = "download_replaced"
 	TypeImported            Type = "imported"
 	TypeImportFailed        Type = "import_failed"
 	TypeImportHeldForReview Type = "import_held_for_review"
@@ -172,7 +183,7 @@ func (_type Type) String() string {
 // TypeValidator is a validator for the "type" field enum values. It is called by the builders before save.
 func TypeValidator(_type Type) error {
 	switch _type {
-	case TypeGrabbed, TypeDownloadCompleted, TypeDownloadFailed, TypeDownloadCancelled, TypeGrabWidened, TypeImported, TypeImportFailed, TypeImportHeldForReview, TypeDriftDetected, TypeDriftConfirmed, TypeDriftReverted, TypeDriftRecovered, TypeSearched, TypeAdded, TypeFileRenamed, TypeFileRemoved, TypeReidentified, TypeMetadataRefreshed, TypeMonitoringChanged, TypeRequestApproved, TypeTranscodeCompleted, TypeTranscodeFailed, TypeTranscodeRejected:
+	case TypeGrabbed, TypeDownloadCompleted, TypeDownloadFailed, TypeDownloadCancelled, TypeGrabWidened, TypeDownloadReplaced, TypeImported, TypeImportFailed, TypeImportHeldForReview, TypeDriftDetected, TypeDriftConfirmed, TypeDriftReverted, TypeDriftRecovered, TypeSearched, TypeAdded, TypeFileRenamed, TypeFileRemoved, TypeReidentified, TypeMetadataRefreshed, TypeMonitoringChanged, TypeRequestApproved, TypeTranscodeCompleted, TypeTranscodeFailed, TypeTranscodeRejected:
 		return nil
 	default:
 		return fmt.Errorf("mediaevent: invalid enum value for type field: %q", _type)
@@ -200,6 +211,26 @@ func ByUpdateTime(opts ...sql.OrderTermOption) OrderOption {
 // ByType orders the results by the type field.
 func ByType(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldType, opts...).ToFunc()
+}
+
+// ByArtistID orders the results by the artist_id field.
+func ByArtistID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldArtistID, opts...).ToFunc()
+}
+
+// ByAlbumID orders the results by the album_id field.
+func ByAlbumID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldAlbumID, opts...).ToFunc()
+}
+
+// BySeriesRoot orders the results by the series_root field.
+func BySeriesRoot(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSeriesRoot, opts...).ToFunc()
+}
+
+// ByBookSeriesRoot orders the results by the book_series_root field.
+func ByBookSeriesRoot(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldBookSeriesRoot, opts...).ToFunc()
 }
 
 // ByMovieField orders the results by movie field.

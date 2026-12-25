@@ -151,7 +151,8 @@ Some config is hot — changed through the UI or API, applied immediately, persi
 | `library.book_language` | ✅ Applies to books added from then on | Settings → Library (Books) |
 | `library.import_mode`, `keep_torrent_seeding`, `import_max_attempts`, `allowed_download_roots` | ✅ | Settings → Library |
 | `library.no_match_cooldown`, `max_grab_failures`, `drift_grace_ticks`, `missing_file_redownload_after` | ✅ | Settings → Library |
-| `download.selective_files`, `download.selection_grace`, `download.space_check`, `download.space_reserve_gb`, `download.path_mappings` | ✅ | Settings → Library |
+| `download.selective_files`, `download.selection_grace`, `download.space_check`, `download.space_reserve_gb`, `download.stall_timeout` | ✅ | Settings → Library |
+| `download.path_mappings` | ✅ | The config file, or `PATCH /api/v1/config/download`; no settings page has it |
 | `ffmpeg.enabled` | ✅ | Settings → Media probe |
 | `ffmpeg.path` | ⚠️ Accepted immediately, but only picked up by the process's prober on the next restart | Settings → Media probe |
 | `transcoding.{enabled,max_concurrent,max_failures,defer_seeding,hw_accel,hw_device,verify.*}` | ✅ Read on every worker tick — no restart | Settings → Transcoding |
@@ -288,6 +289,7 @@ Independently of `auth.lockout`, login, registration and the OIDC callback are r
 | `library.music_tags.strip` | list | `[COMMENT, ENCODEDBY, URL, FILEWEBPAGE, AUDIOSOURCEWEBPAGE, PAYMENTWEBPAGE, PUBLISHERWEBPAGE]` | Tags removed from every file Streamline writes, by MusicBrainz Picard's names. An entry ending in `*` matches every tag starting with it. **Runtime-editable** |
 | `library.music_tags.preserve` | list | `[REPLAYGAIN_*, R128_*, LYRICS, UNSYNCEDLYRICS, ACOUSTID_*, BPM, INITIALKEY]` | Tags never written or removed, even when Streamline manages them or `strip` names them. **Runtime-editable** |
 | `library.music_editions.formats` | list | `[]` | Format families an album follows an edition of when nobody picked one, preferred first: any of `digital`, `cd`, `vinyl`, `cassette`. An edition is of a family when all its audio discs are. Empty leaves the pick to the release dates. A change re-fetches every album without files that follows the automatic pick; an album holding files keeps its edition. **Runtime-editable** |
+| `library.music_editions.lyrics` | string | `uncensored` | Which of a censored and an uncensored edition an album follows when nobody picked one, read from the release's MusicBrainz disambiguation (`clean`, `edited` or `censored`): `uncensored` ranks a censored edition after every other, `censored` before, `any` alike. Ranked before the formats and countries; an instrumental or karaoke edition always comes after a sung one. **Runtime-editable** |
 | `library.music_editions.countries` | list | `[]` | MusicBrainz release countries, preferred first, ranked after the formats: two-letter codes, `XW` for worldwide, `XE` for Europe. **Runtime-editable** |
 | `library.probe.min_duration_ratio` | float | `0.5` | Hold an import when the probed duration falls below this share of the expected runtime — the check for sample clips and truncated remuxes. A ratio, not a percentage: `0.5` is half. Greater than 0, at most 1. **Runtime-editable** |
 | `library.no_match_cooldown` | duration | `6h` | Quiet period after a search finds nothing acceptable |
@@ -310,7 +312,7 @@ check.
 | Check | Holds when |
 | --- | --- |
 | `corrupt` | ffprobe cannot read the file (reported alone — nothing else is knowable) |
-| `resolution` | The probed resolution is *below* what the release name claimed. Either dimension can reach a class, so a 1920×800 scope film and a 1440×1080 4:3 film both count as 1080p. Higher than claimed never holds |
+| `resolution` | The probed resolution is *below* what the release name claimed. Either dimension can reach a class, so a 1920×800 scope film, a 1440×1080 4:3 film and a 1780×960 encode cropped on every side all count as 1080p. Higher than claimed never holds |
 | `duration` | Probed duration is under `library.probe.min_duration_ratio` × the title's runtime. Skipped when the runtime is unknown |
 | `codec` | The profile's `allowed_codecs` is non-empty and the probed video codec is not in it |
 | `always_ask` | `library.probe.always_ask` is on and nothing else objected. Music and book imports too; a discography pack is held once, before any album |
@@ -404,7 +406,7 @@ A rejected encode lands on the queue as `rejected` with both sizes and the check
 
 None of these keys is read at boot, so a change needs no restart: `enabled` and `max_concurrent` are read at every worker tick, and `max_failures` when a job fails. Turning `enabled` off does not interrupt an encode already running; it stops the next one from starting. `hw_accel` and `hw_device` are probed the first time a job needs them and the result is kept until either key changes, so a fixed device passthrough takes effect on the next job with no restart — except under `hw_accel: vaapi`, where a job held back for the missing hardware also drops that result, so a device that comes back is picked up on the next job. The view reports `hw_status` (`off`, `ready` or `unavailable`) and, when unavailable, `hw_reason` with the probe's error.
 
-The worker needs `ffmpeg` itself, not just `ffprobe`. With `ffmpeg.enabled: false`, or with the binary missing, the worker stays idle and **Scan library** refuses with a `409` rather than queueing rows nothing would ever drain. The official Docker image ships both binaries.
+The worker needs both binaries: `ffprobe` reads every source and checks every output, `ffmpeg` encodes. With `ffmpeg.enabled: false`, or with either one missing, the worker stays idle and **Scan library** refuses with a `409` rather than queueing rows nothing would ever drain. The official Docker image ships both binaries.
 
 ### log
 
@@ -515,7 +517,7 @@ Per entry:
 | `library_section_tv` | | Plex section key holding TV |
 | `path_mappings[]` | | `{from, to}`: `from` a folder as Streamline sees it (absolute), `to` the same folder as the server sees it (absolute; a Windows path such as `D:\Movies` is accepted). First matching prefix wins |
 
-Streamline asks a server to rescan only the folders a change touched, collecting changes for 30 seconds into one request. Each folder goes through `path_mappings` first; if one still lies outside every library the server reports, that request rescans the whole library instead (for Plex the configured section, else every section). In Docker or Kubernetes the server usually sees the library elsewhere (Streamline's `/srv/streamline/movies` is Plex's `/data/movies`), so add a mapping per library root — see [Path mappings](First-Run-Setup#path-mappings).
+Streamline asks a server to rescan only the folders a change touched, collecting changes for 30 seconds into one request. Each folder goes through `path_mappings` first; if one still lies outside every library the server reports, that request rescans the whole library instead (for Plex the configured section, else every section). A server with no library of the kind changed — no music library on a Plex that only holds films and series — is left alone. In Docker or Kubernetes the server usually sees the library elsewhere (Streamline's `/srv/streamline/movies` is Plex's `/data/movies`), so add a mapping per library root — see [Path mappings](First-Run-Setup#path-mappings).
 
 Both section keys are Plex-only. Leave them unset and Streamline looks the section up by matching the folder (or, for a whole-library rescan, the mapped library root) against the paths Plex reports. When even that misses, Streamline falls back to rescanning **every** section: set the two keys to scope it. Settings → Media servers lists the available sections (`POST /api/v1/media-servers/discover`).
 
@@ -529,6 +531,7 @@ Governs [selective file download](First-Run-Setup#selective-file-download) — g
 | `download.selection_grace` | duration | `10m` | How long a magnet-sourced selection may sit unresolved before giving up and downloading the release whole |
 | `download.space_check` | bool | `true` | Refuse a grab that would not fit on the download client's disk once its active downloads finish. **Runtime-editable** |
 | `download.space_reserve_gb` | int (0–255) | `10` | Gigabytes (10^9 bytes) the space check always leaves free on the download disk, for grabs and uploads. **Runtime-editable** |
+| `download.stall_timeout` | duration (at least `1h`) or `off` | `off` (`6h` in a new install's file) | How long a download an automatic search picked can receive nothing before its release is [blocked and replaced](Activity-and-Calendar#stalled-downloads). A file that does not name it means `off`; the file `config init`, a first start and the NixOS module write says `6h`. **Runtime-editable** |
 | `download.path_mappings` | list of `{from, to}` | `[]` | Translates a save path your download client reports into one Streamline can open. First matching prefix wins. Both sides must be absolute. **Runtime-editable** |
 
 #### Path mappings

@@ -172,6 +172,22 @@ const codeFilesUnknown = "files_unknown"
 // looks gone. The SPA renders the message verbatim.
 const codeLibraryOffline = "library_offline"
 
+// codeSchedulerStarting and codeSchedulerStopping mark a run the scheduler
+// refuses for a state of its own, not of the job asked for: the once jobs are
+// still running at startup, or streamline is shutting down. The bare 409
+// reads "conflicts with something that already exists" in the SPA, which
+// names neither; it words each code itself.
+const (
+	codeSchedulerStarting = "scheduler_starting"
+	codeSchedulerStopping = "scheduler_stopping"
+)
+
+// errSchedulerRefused is errConflict for a run the scheduler refuses under
+// one of the two codes above.
+func errSchedulerRefused(code, msg string) ConflictJSONResponse {
+	return ConflictJSONResponse{Message: msg, Code: &code}
+}
+
 // codeIndexersUnavailable marks a release search no enabled indexer answered:
 // a 504 when every one of them timed out, a 502 otherwise. An empty 200 there
 // read as "No releases found" from a search that never heard back from
@@ -266,10 +282,10 @@ func errRateLimited(err error) RateLimitedJSONResponse {
 const codeProviderUnavailable = "provider_unavailable"
 
 // codeWorkerUnavailable marks a 409 from POST /transcoding/scan raised because
-// the worker cannot run (ffmpeg disabled or not found), as opposed to the
-// plain 409 for a scan already in flight. The SPA reads both scan 409s as
-// "already running" without it, and its Scan button then latches into "scan
-// started" for a scan that never began.
+// the worker cannot run (ffmpeg disabled, or ffmpeg/ffprobe not found), as
+// opposed to the plain 409 for a scan already in flight. The SPA reads both
+// scan 409s as "already running" without it, and its Scan button then latches
+// into "scan started" for a scan that never began.
 const codeWorkerUnavailable = "worker_unavailable"
 
 // errWorkerUnavailable is errConflict for a scan the worker cannot serve.

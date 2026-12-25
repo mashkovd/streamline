@@ -21,6 +21,8 @@
 	// changes list or as the banner on its item's own page. Follow and keep
 	// are answered here; finding a removed title again and removing it run
 	// here too, the editions through the album's own picker, or the page's.
+	// An album MusicBrainz removed or merged away can be removed as well: a
+	// merge into an album the library already uses has no other way out.
 	let {
 		change: c,
 		variant = "row",
@@ -56,9 +58,11 @@
 				? `/series/${c.owner.id}`
 				: c.kind === "artist_removed"
 					? `/music/artists/${c.owner.id}`
-					: c.kind === "book_removed"
-						? `/books/${c.owner.id}`
-						: null,
+					: c.kind === "album_removed" || c.kind === "album_merged"
+						? `/music/albums/${c.owner.id}`
+						: c.kind === "book_removed"
+							? `/books/${c.owner.id}`
+							: null,
 	);
 	const sectionHref = $derived(
 		c.owner.type === "movie"
@@ -183,12 +187,23 @@
 				: [c.details.current],
 	);
 
-	const follow = createAction(() => ({
-		run: () => followChange(c.id),
+	// Following unlisted tracks removes them, so it confirms first and asks
+	// whether their files go too; any other change follows at once.
+	const unlisted = $derived(c.kind === "tracks_unlisted");
+	let unlistedOpen = $state(false);
+	const follow = createAction<boolean>(() => ({
+		run: (withFiles) => followChange(c.id, withFiles === true),
 		refresh: [["metadata-changes"], ...refreshKeys],
 		failed: updateFailed,
 		succeeded: () => i18n.change_followed({ provider }),
+		after: () => {
+			unlistedOpen = false;
+		},
 	}));
+	function startFollow() {
+		if (unlisted) unlistedOpen = true;
+		else follow.mutate(false);
+	}
 	const keep = createAction(() => ({
 		run: () => keepChange(c.id),
 		refresh: [["metadata-changes"]],
@@ -206,7 +221,9 @@
 		succeeded: () => i18n.library_removed({ title: c.owner.title }),
 		after: () => {
 			deleteOpen = false;
-			if (variant === "banner") navigate(sectionHref);
+			// A removed album leaves its artist's page standing.
+			if (variant === "banner")
+				navigate(c.owner.type === "album" && c.owner.artist_id ? `/music/${c.owner.artist_id}` : sectionHref);
 		},
 	}));
 
@@ -278,7 +295,11 @@
 	{/if}
 	<div class="mt-3 flex flex-wrap gap-2">
 		{#if !removed}
-			<Button size="sm" disabled={busy} onclick={() => follow.mutate()}>
+			<Button
+				size="sm"
+				disabled={busy}
+				onclick={startFollow}
+			>
 				<span class="max-md:hidden">{i18n.change_follow({ provider })}</span>
 				<span class="md:hidden">{i18n.change_follow_short()}</span>
 			</Button>
@@ -360,6 +381,20 @@
 		onClose={() => (reidentifyOpen = false)}
 	/>
 {/if}
+{#if unlisted}
+	<DeleteTitleDialog
+		open={unlistedOpen}
+		title={i18n.change_unlisted_remove_title()}
+		body={i18n.change_unlisted_remove_body()}
+		filesLabel={i18n.bulk_delete_files_label({ items: NOUN_FILE.items })}
+		filesNote={i18n.common_cannot_undo()}
+		canDeleteFiles={files > 0}
+		removesTorrents={false}
+		pending={follow.isPending}
+		onClose={() => (unlistedOpen = false)}
+		onConfirm={(withFiles) => follow.mutate(withFiles)}
+	/>
+{/if}
 {#if removeBase}
 	<DeleteTitleDialog
 		open={deleteOpen}
@@ -370,7 +405,9 @@
 				? i18n.series_remove_body()
 				: c.owner.type === "artist"
 					? i18n.music_remove_body()
-					: i18n.books_remove_body()}
+					: c.owner.type === "album"
+						? i18n.music_album_remove_body()
+						: i18n.books_remove_body()}
 		filesLabel={i18n.bulk_delete_files_label({ items: NOUN_FILE.items })}
 		filesNote={i18n.common_cannot_undo()}
 		canDeleteFiles={true}

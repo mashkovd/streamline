@@ -75,8 +75,8 @@ type Store interface {
 	) ([]*ent.Artist, uint32, error)
 	// ArtistCounts is the faceted tally behind the artist list's toolbar.
 	ArtistCounts(ctx context.Context, p ListArtistsParams) (ArtistCounts, error)
-	// AlbumRollups tallies tracks, files, bytes and runtime per album for the
-	// given artists.
+	// AlbumRollups tallies tracks, files, missing tracks, bytes and runtime per
+	// album for the given artists.
 	AlbumRollups(
 		ctx context.Context,
 		artistIDs []uint32,
@@ -102,8 +102,9 @@ type Store interface {
 		at time.Time,
 	) error
 	// SetArtistMonitor stores the policy and applies it to the existing
-	// albums, all and future only to the listed release types; it never
-	// touches album status. It returns how many albums it monitored and
+	// albums, all and future only to the listed release types. Any policy but
+	// manual monitors every track again and settles the status of the albums
+	// that had one cut. It returns how many albums it monitored and
 	// unmonitored.
 	SetArtistMonitor(
 		ctx context.Context,
@@ -121,7 +122,13 @@ type Store interface {
 	) (int, int, error)
 	// SetAlbumMonitored sets the flag by hand, pinning it against
 	// ReapplyMonitorPolicies until the artist's policy is next changed.
+	// Monitoring the album monitors every one of its tracks.
 	SetAlbumMonitored(ctx context.Context, id uint32, monitored bool) error
+	// SetTrackMonitored monitors or cuts one track and pins its album's
+	// flag. Monitoring a track of an unmonitored album monitors the album
+	// with that track alone; cutting the last monitored track unmonitors the
+	// album and leaves the track monitored. An unknown id is ent's not found.
+	SetTrackMonitored(ctx context.Context, id uint32, monitored bool) error
 	SetAlbumStatus(
 		ctx context.Context,
 		id uint32,
@@ -229,7 +236,21 @@ type Store interface {
 	// DeleteArtist hands each shared album the artist owns to its lowest-id
 	// co-artist and deletes the artist, in one transaction, returning the
 	// moved album ids.
-	DeleteArtist(ctx context.Context, id uint32) ([]uint32, error)
+	DeleteArtist(
+		ctx context.Context,
+		id uint32,
+		stat FileStat,
+	) ([]uint32, error)
+	// DeleteAlbum deletes one album with its tracks and their file rows and
+	// dismisses its download records still in flight.
+	DeleteAlbum(ctx context.Context, id uint32, stat FileStat) error
+	// AlbumHasChange reports whether the album carries a metadata change of
+	// one of kinds, pending or kept.
+	AlbumHasChange(
+		ctx context.Context,
+		albumID uint32,
+		kinds ...metadatachange.Kind,
+	) (bool, error)
 	// ListEligibleAlbumsForSync returns wanted, monitored, released, hydrated
 	// albums under the failure cap and past cooldown with no in-flight record,
 	// least recently searched first. The artist is eager-loaded.
@@ -286,7 +307,7 @@ type Store interface {
 	SetBookSlot(ctx context.Context, id uint32, kind string, monitored bool) error
 	// DeleteBook returns the ids of the people left with no contribution and
 	// deleted with it.
-	DeleteBook(ctx context.Context, id uint32) ([]uint32, error)
+	DeleteBook(ctx context.Context, id uint32, stat FileStat) ([]uint32, error)
 	DeleteBooks(ctx context.Context, ids []uint32) error
 	// ListActiveBookRecords returns the in-flight download records of the
 	// given books.
@@ -365,9 +386,14 @@ type Store interface {
 		id uint32,
 		language, publisher string,
 	) error
-	DeleteSeries(ctx context.Context, id uint32) ([]uint32, error)
-	// ListUpgradeCandidateAlbums returns the monitored albums that hold a file
-	// and have no live record, tracks and their files loaded.
+	DeleteSeries(
+		ctx context.Context,
+		id uint32,
+		stat FileStat,
+	) ([]uint32, error)
+	// ListUpgradeCandidateAlbums returns the monitored albums whose monitored
+	// tracks hold a file and that have no live record, those tracks and their
+	// files loaded.
 	ListUpgradeCandidateAlbums(ctx context.Context) ([]*ent.Album, error)
 	// SetLiveAlbumRecordReplaceMode flags the album's newest downloading record.
 	SetLiveAlbumRecordReplaceMode(
@@ -641,7 +667,11 @@ type Store interface {
 		ctx context.Context,
 		cutoff time.Time,
 	) ([]*ent.Movie, error)
-	DeleteMovie(ctx context.Context, id uint32) error
+	// DeleteMovie deletes the movie. A non-nil stat, here and on the other
+	// title deletes, is a delete with its files: in the same transaction, each
+	// file stat identifies becomes a FileRemoval and each of the title's
+	// torrents a TitleTorrentRemoval.
+	DeleteMovie(ctx context.Context, id uint32, stat FileStat) error
 	UpdateMovie(
 		ctx context.Context,
 		id uint32,
@@ -668,6 +698,9 @@ type Store interface {
 	// RecentArrivals lists the newest limit imports across movies, series,
 	// albums and books, newest first.
 	RecentArrivals(ctx context.Context, limit int) ([]Arrival, error)
+	// LibrarySummary counts what each of the four libraries holds, wants and
+	// has on its way at now.
+	LibrarySummary(ctx context.Context, now time.Time) (LibrarySummary, error)
 
 	// movie events
 	RecentActivity(
@@ -717,6 +750,7 @@ type Store interface {
 		ctx context.Context,
 		id, movieID, episodeID uint32,
 		episodeIDs []uint32,
+		scope downloadrecord.Scope,
 		reason string,
 	) error
 	// IdentifyAlbumDownloadRecord files a proposal that matched nothing under
@@ -819,19 +853,51 @@ type Store interface {
 		id uint32,
 		tracks, folders map[string]uint32,
 	) error
+	// ListHeldRecordsFromOtherBuilds returns the held records another build
+	// held, or that carry no build.
+	ListHeldRecordsFromOtherBuilds(
+		ctx context.Context,
+		build string,
+	) ([]*ent.DownloadRecord, error)
+	// ReverifyHeldDownloadRecord moves a held record to importing with
+	// verification on, keeping the reasons it was held for, and reports
+	// whether it did.
+	ReverifyHeldDownloadRecord(
+		ctx context.Context,
+		id uint32,
+		heldBuild string,
+		reasons []schema.HoldReason,
+	) (bool, error)
+	// RecordTargetHasFile reports whether the title a record imports into
+	// holds a present file.
+	RecordTargetHasFile(
+		ctx context.Context,
+		id uint32,
+		bookKind downloadrecord.BookKind,
+	) (bool, error)
 	FailHeldDownloadRecord(
 		ctx context.Context,
 		id uint32,
+		why downloadrecord.RejectedReason,
 		reason string,
 		requeue bool,
 	) error
-	RejectDownloadingRecord(ctx context.Context, id uint32, reason string) error
+	RejectDownloadingRecord(
+		ctx context.Context,
+		id uint32,
+		why downloadrecord.RejectedReason,
+		reason string,
+	) error
+	RejectCancelledRecord(ctx context.Context, id uint32, reason string) error
 	ListDownloadingAlbumRecords(ctx context.Context) ([]*ent.DownloadRecord, error)
 	RecordImportSuccess(ctx context.Context, p RecordImportSuccessParams) error
 	RecordEpisodeImportSuccess(
 		ctx context.Context,
 		p RecordEpisodeImportSuccessParams,
 	) error
+	// CompleteSeasonPackRecord completes a season pack's record and settles
+	// the episodes it still holds in flight.
+	CompleteSeasonPackRecord(ctx context.Context, recordID uint32) error
 	RecordBookImportSuccess(
 		ctx context.Context,
 		p RecordBookImportSuccessParams,
@@ -849,10 +915,55 @@ type Store interface {
 	) error
 	RecordImportFailure(ctx context.Context, p RecordImportFailureParams) error
 	RetryFailedDownloadRecord(ctx context.Context, id uint32) error
-	// RejectedReleases is the blocklist the automatic grab paths filter on:
-	// the releases a user rejected from the held-download dialog, per item.
+	// RejectedReleases is the blocklist the automatic grab paths filter on
+	// and a manual search marks: the releases blocked, per item.
 	RejectedReleases(ctx context.Context) (*ReleaseBlocklist, error)
+	ListBlockedDownloadRecords(
+		ctx context.Context,
+		limit, offset uint32,
+	) ([]*ent.DownloadRecord, uint32, error)
+	BlockDownloadRecord(ctx context.Context, id uint32) error
+	UnblockDownloadRecord(ctx context.Context, id uint32) error
 	SetDownloadRecordSavePath(ctx context.Context, id uint32, path string) error
+	// ReplaceDownloadRecord files the release taking over from a stalled one
+	// and refuses the stalled one in the same transaction.
+	ReplaceDownloadRecord(
+		ctx context.Context,
+		old StalledRecord,
+		p CreateDownloadRecordParams,
+		byHand bool,
+	) (*ent.DownloadRecord, error)
+	RefuseStalledRecord(ctx context.Context, old StalledRecord) error
+	OweTorrentRemoval(ctx context.Context, clientName, hash string) error
+	ListStallableRecords(ctx context.Context) ([]*ent.DownloadRecord, error)
+	ClientFinishedGrabSince(
+		ctx context.Context,
+		client string,
+		at time.Time,
+	) (bool, error)
+	FindStallableRecord(
+		ctx context.Context,
+		id uint32,
+	) (*ent.DownloadRecord, error)
+	OtherDownloadInFlight(
+		ctx context.Context,
+		rec *ent.DownloadRecord,
+	) (bool, error)
+	RecordTitleHoldsFile(
+		ctx context.Context,
+		rec *ent.DownloadRecord,
+	) (bool, error)
+	SetReplaceSearchedAt(ctx context.Context, id uint32, at time.Time) error
+	TorrentHashesInUse(
+		ctx context.Context,
+		hashes []string,
+	) (map[string]struct{}, error)
+	SetDownloadRecordIdle(
+		ctx context.Context,
+		id uint32,
+		progressBytes int64,
+		idleSeconds uint32,
+	) error
 	CountLiveDownloadRecords(ctx context.Context) (int, error)
 	// ListDownloadRecordsByPathPrefix returns records whose save_path sits
 	// under prefix. Used by the library path migration.
@@ -937,13 +1048,26 @@ type Store interface {
 	// SettleOwnerlessRecords dismisses the in-flight records a deleted title
 	// left behind and returns how many.
 	SettleOwnerlessRecords(ctx context.Context) (int, error)
-	// TitleTorrents lists the client and hash of every torrent a title's
-	// records name, read before the title is deleted.
-	TitleTorrents(
+	ListTitleTorrentRemovals(
 		ctx context.Context,
-		kind TitleKind,
-		id uint32,
-	) ([]TorrentRef, error)
+	) ([]*ent.TitleTorrentRemoval, error)
+	DeleteTitleTorrentRemoval(ctx context.Context, id uint32) error
+	ListFileRemovals(
+		ctx context.Context,
+		afterID uint32,
+		limit int,
+	) ([]*ent.FileRemoval, error)
+	ListFileRemovalPaths(ctx context.Context) ([]string, error)
+	ListFileRemovalsByPathPrefix(
+		ctx context.Context,
+		prefix string,
+	) ([]*ent.FileRemoval, error)
+	UpdateFileRemovalPath(ctx context.Context, id uint32, path string) error
+	DeleteFileRemovals(ctx context.Context, ids []uint32) error
+	ListMediaFilePathsFrom(ctx context.Context, prefix string) ([]string, error)
+	// PlacingSince reports whether an import that began after since may be
+	// placing a file whose row is not written yet.
+	PlacingSince(ctx context.Context, since time.Time) (bool, error)
 	// OwnedTorrentHashes returns, among hashes, those a record filed under a
 	// title names.
 	OwnedTorrentHashes(
@@ -1016,7 +1140,8 @@ type Store interface {
 	// artist that remains.
 	RepointArtist(ctx context.Context, id uint32, mbid string) (uint32, error)
 	// DeleteAlbumTracks deletes these tracks of the album; their files stay
-	// on disk, untracked.
+	// on disk, untracked. An album left with no monitored track goes
+	// unmonitored with every track monitored, as a re-hydration does.
 	DeleteAlbumTracks(ctx context.Context, albumID uint32, ids []uint32) error
 	// DeleteStalePendingAdoptions prunes pending proposals for a client whose
 	// torrent_hash is absent from its current managed torrents (liveHashes).
@@ -1166,12 +1291,17 @@ type Store interface {
 		ctx context.Context,
 		mediaFileID, movieID uint32,
 	) error
-	// DeleteMediaFileAndRevertAlbum removes a track's MediaFile row and moves
-	// its album from available to wanted, atomically.
+	// DeleteMediaFileAndRevertAlbum removes a track's MediaFile row and, once
+	// a monitored track holds no file, moves its album from available to
+	// wanted, atomically.
 	DeleteMediaFileAndRevertAlbum(
 		ctx context.Context,
 		mediaFileID, albumID uint32,
 	) error
+	// RevertIncompleteAlbum moves the album from available to wanted once one
+	// of its monitored tracks holds no file. Call it after the file rows are
+	// deleted.
+	RevertIncompleteAlbum(ctx context.Context, id uint32) error
 	// DeleteMediaFileAndRevertBookSlot removes a book's MediaFile row and, once
 	// the slot holds no file, moves it from available to wanted, atomically.
 	DeleteMediaFileAndRevertBookSlot(
@@ -1471,14 +1601,14 @@ type Store interface {
 	// AlbumIDsByMBID maps each release-group mbid that is a library album to its id.
 	AlbumIDsByMBID(ctx context.Context, mbids []string) (map[string]uint32, error)
 	// IsAlbumMonitoredByMBID reports whether a library album with this
-	// release-group mbid exists and is monitored.
+	// release-group mbid exists and is monitored with none of its tracks cut.
 	IsAlbumMonitoredByMBID(ctx context.Context, mbid string) (bool, error)
 	// FindAlbumByMBID returns nil, nil on a miss; tracks are eager-loaded
 	// (disc, then position) with their media files.
 	FindAlbumByMBID(ctx context.Context, mbid string) (*ent.Album, error)
 	// AdoptAlbumFiles attaches existing files to the album's tracks in one
-	// transaction and marks the album available only when every track is
-	// covered.
+	// transaction and marks the album available only when every monitored
+	// track is covered; otherwise an available album goes back to wanted.
 	AdoptAlbumFiles(
 		ctx context.Context,
 		albumID uint32,
@@ -1550,7 +1680,7 @@ type Store interface {
 		episodeIDs []uint32,
 		seasons []uint16,
 	) error
-	DeleteTVShow(ctx context.Context, id uint32) error
+	DeleteTVShow(ctx context.Context, id uint32, stat FileStat) error
 	SetSeasonMonitored(ctx context.Context, id uint32, monitored bool) error
 	TVShowTVDBIndex(ctx context.Context) (map[uint32]uint32, error)
 	ListMediaFilesForDrift(

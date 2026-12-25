@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/datahearth/streamline/ent"
@@ -23,8 +24,11 @@ import (
 	"github.com/datahearth/streamline/internal/events"
 	"github.com/datahearth/streamline/internal/indexer"
 	"github.com/datahearth/streamline/internal/library"
+	"github.com/datahearth/streamline/internal/library/removal"
+	"github.com/datahearth/streamline/internal/media/background"
 	"github.com/datahearth/streamline/internal/mediaserver"
 	"github.com/datahearth/streamline/internal/metadata"
+	"github.com/datahearth/streamline/internal/observability"
 	"github.com/datahearth/streamline/internal/otelx"
 	"github.com/datahearth/streamline/internal/posters"
 	"github.com/datahearth/streamline/internal/scheduler"
@@ -88,6 +92,12 @@ type Service struct {
 	posters  posters.Manager
 	download download.Downloader
 	ms       mediaserver.Refresher
+	removals removal.Starter
+
+	background background.Group
+	// enrichQueue runs the person enrichment passes an add starts one at a
+	// time.
+	enrichQueue sync.Mutex
 }
 
 func NewService(
@@ -96,8 +106,23 @@ func NewService(
 	p posters.Manager,
 	dl download.Downloader,
 	ms mediaserver.Refresher,
+	removals removal.Starter,
 ) *Service {
-	return &Service{db: store, metadata: meta, posters: p, download: dl, ms: ms}
+	return &Service{
+		db: store, metadata: meta, posters: p, download: dl, ms: ms,
+		removals: removals,
+	}
+}
+
+// StopBackground cancels the poster fetches and the person enrichment of an
+// add, which the service runs off its callers' goroutines, and waits for them
+// to return, so none of them lands after the caller's own teardown. A media
+// server refresh
+// (mediaserver.RefreshInBackground) is not part of it: it calls only the
+// Refresher, and starts nothing without one. The server never calls it: that
+// work lives as long as the process.
+func (s *Service) StopBackground() {
+	s.background.Stop()
 }
 
 var _ Manager = (*Service)(nil)
@@ -129,12 +154,77 @@ func seedSeasons(d *metadata.TVDetails) []db.SeasonSeed {
 	return seasons
 }
 
+// presetSeasons writes a monitoring preset into the seeds of a show that is
+// about to be created, so the show is committed with the flags the preset
+// asks for and never with others. It decides what applyPreset decides for a
+// show holding no file: an episode is monitored when the preset wants it, a
+// special only when library.monitor_specials allows it under "all", "future"
+// and "missing", and a season when one of its episodes is. An empty preset
+// leaves the seeds as they are.
+func presetSeasons(
+	seasons []db.SeasonSeed,
+	preset string,
+	now time.Time,
+	monitorSpecials bool,
+) []db.SeasonSeed {
+	if preset == "" {
+		return seasons
+	}
+	// The series premiere: the lowest-numbered episode of the lowest-numbered
+	// regular season that has one.
+	pilotSeason, pilotEpisode := -1, -1
+	for si, se := range seasons {
+		if se.Number == 0 || len(se.Episodes) == 0 ||
+			(pilotSeason >= 0 && seasons[pilotSeason].Number <= se.Number) {
+			continue
+		}
+		pilotSeason, pilotEpisode = si, 0
+		for ei, e := range se.Episodes {
+			if e.Number < se.Episodes[pilotEpisode].Number {
+				pilotEpisode = ei
+			}
+		}
+	}
+	noSpecials := !monitorSpecials &&
+		(preset == "all" || preset == "future" || preset == "missing")
+	out := make([]db.SeasonSeed, 0, len(seasons))
+	for si, se := range seasons {
+		episodes := make([]db.EpisodeSeed, 0, len(se.Episodes))
+		seasonMon := false
+		for ei, e := range se.Episodes {
+			aired := e.AirDate != nil && !e.AirDate.IsZero() &&
+				!e.AirDate.After(now)
+			on := presetWants(
+				preset,
+				aired,
+				false,
+				si == pilotSeason && ei == pilotEpisode,
+				// The flag CreateTVShow derives: its season's, off while TBA.
+				!se.Unmonitored && (e.Title != "" || e.AirDate != nil),
+			) && (se.Number != 0 || !noSpecials)
+			e.Monitored = &on
+			seasonMon = seasonMon || on
+			episodes = append(episodes, e)
+		}
+		se.Episodes = episodes
+		se.Unmonitored = !seasonMon
+		out = append(out, se)
+	}
+	return out
+}
+
+// Add creates the show with its seasons, episodes and cast in one
+// transaction. preset is the one-shot monitoring preset of Update, written
+// into that same transaction, so no reader and no search ever sees the show
+// with other flags; empty keeps the default, every season monitored but the
+// specials library.monitor_specials leaves out.
 func (s *Service) Add(
 	ctx context.Context,
 	tvdbID uint32,
 	qualityProfile string,
+	preset string,
 ) (*ent.TVShow, error) {
-	return s.addSeries(ctx, tvdbID, qualityProfile, nil)
+	return s.addSeries(ctx, tvdbID, qualityProfile, preset, nil)
 }
 
 // A marker under the data directory preserves provider identity across
@@ -172,13 +262,14 @@ func (s *Service) AddManualSeries(ctx context.Context, d *metadata.TVDetails) (*
 	if d == nil || (d.TVDBID == 0 && d.TMDBTVID == 0) {
 		return nil, metadata.ErrNotFound
 	}
-	return s.addSeries(ctx, d.TVDBID, "", d)
+	return s.addSeries(ctx, d.TVDBID, "", "", d)
 }
-func (s *Service) addSeries(ctx context.Context, tvdbID uint32, qualityProfile string, manual *metadata.TVDetails) (*ent.TVShow, error) {
+func (s *Service) addSeries(ctx context.Context, tvdbID uint32, qualityProfile, preset string, manual *metadata.TVDetails) (*ent.TVShow, error) {
 	ctx, span := tracer.Start(ctx, "tvshow.add",
 		trace.WithAttributes(
 			attribute.Int("tvdb.id", int(tvdbID)),
 			attribute.String("quality_profile", qualityProfile),
+			attribute.String("preset", preset),
 		),
 	)
 	defer span.End()
@@ -205,6 +296,12 @@ func (s *Service) addSeries(ctx context.Context, tvdbID uint32, qualityProfile s
 	seasons := seedSeasons(d)
 	if manual == nil {
 		cast = s.seriesCast(ctx, tvdbID)
+		seasons = presetSeasons(
+			seasons,
+			preset,
+			time.Now(),
+			config.Get().Library.MonitorSpecials,
+		)
 	} else {
 		source = func(show *ent.TVShow) error { return recordSource(config.Get().DataDir, show) }
 		for i := range seasons {
@@ -242,7 +339,7 @@ func (s *Service) addSeries(ctx context.Context, tvdbID uint32, qualityProfile s
 	}
 
 	s.fetchPoster(ctx, show.ID, d.PosterPath)
-	s.enrichPeople(ctx, show.ID)
+	s.enrichPeopleInBackground(ctx, show.ID)
 
 	showsAdded.Add(ctx, 1)
 	slog.InfoContext(
@@ -262,14 +359,14 @@ func (s *Service) fetchPoster(ctx context.Context, id uint32, posterPath string)
 	if posterPath == "" || s.posters == nil {
 		return
 	}
-	bg := context.WithoutCancel(ctx)
 	src := metadata.TVDBArtworkURL(posterPath)
-	go func() {
+	s.background.Start(context.WithoutCancel(ctx), func(bg context.Context) {
+		defer observability.RecoverPanic(bg, "tvshow.fetch_poster", nil)
 		if err := s.posters.Follow(bg, "tvshows", id, src); err != nil {
 			slog.WarnContext(bg, "tv poster fetch failed",
 				"tvshow.id", id, "error", err)
 		}
-	}()
+	})
 }
 
 func (s *Service) List(
@@ -558,8 +655,14 @@ func (s *Service) applyPreset(ctx context.Context, id uint32, preset string) err
 	for _, se := range show.Edges.Seasons {
 		seasonMon := false
 		for _, e := range se.Edges.Episodes {
-			if presetWants(preset, e, now, e == pilot) &&
-				(se.Number != 0 || !noSpecials) {
+			aired := !e.AirDate.IsZero() && !e.AirDate.After(now)
+			if presetWants(
+				preset,
+				aired,
+				len(e.Edges.MediaFiles) > 0,
+				e == pilot,
+				e.Monitored,
+			) && (se.Number != 0 || !noSpecials) {
 				epOn = append(epOn, e.ID)
 				seasonMon = true
 			} else {
@@ -600,14 +703,14 @@ func pilotEpisode(show *ent.TVShow) *ent.Episode {
 	return nil
 }
 
+// presetWants reports whether preset monitors an episode. current is the
+// episode's flag as it stands, which an unknown preset keeps. presetSeasons
+// and applyPreset both decide through it, so a preset means the same on an
+// add and on an update.
 func presetWants(
 	preset string,
-	e *ent.Episode,
-	now time.Time,
-	isPilot bool,
+	aired, hasFile, isPilot, current bool,
 ) bool {
-	aired := !e.AirDate.IsZero() && !e.AirDate.After(now)
-	hasFile := len(e.Edges.MediaFiles) > 0
 	switch preset {
 	case "all":
 		return true
@@ -622,7 +725,7 @@ func presetWants(
 	case "pilot":
 		return isPilot
 	default:
-		return e.Monitored
+		return current
 	}
 }
 
@@ -700,10 +803,8 @@ func (s *Service) Delete(ctx context.Context, id uint32, opts DeleteOptions) err
 		))
 	defer span.End()
 
-	var torrents []db.TorrentRef
+	var stat db.FileStat
 	if opts.DeleteFiles {
-		// Before DeleteTVShow: the records name no episode after it.
-		torrents = s.download.TitleTorrents(ctx, db.TitleSeries, id)
 		show, err := s.db.FindTVShowByID(ctx, id)
 		if err != nil {
 			if ent.IsNotFound(err) {
@@ -714,49 +815,22 @@ func (s *Service) Delete(ctx context.Context, id uint32, opts DeleteOptions) err
 			}
 			return otelx.RecordSpanError(span, err)
 		}
-		root := config.Get().Library.SeriesPath
-		var (
-			requested, kept int
-			removed         []string
-		)
+		var files []removal.File
 		for _, se := range show.Edges.Seasons {
 			for _, e := range se.Edges.Episodes {
-				for _, f := range e.Edges.MediaFiles {
-					requested++
-					removed = append(removed, f.Path)
-					if err := library.RemoveTrackedFile(
-						ctx,
-						f,
-						root,
-					); err != nil {
-						kept++
-						// Error, not warn: the operator asked for the files and
-						// is about to be told the show was removed. A file that
-						// outlived the row it was reachable through is only
-						// findable from here.
-						slog.ErrorContext(
-							ctx,
-							"tv file was not deleted from disk",
-							"tvshow.id",
-							id,
-							"path",
-							f.Path,
-							"error",
-							err,
-						)
-					}
-				}
+				files = append(files,
+					removal.Files(db.RootSeries, e.Edges.MediaFiles...)...)
 			}
 		}
-		span.SetAttributes(
-			attribute.Int("files.requested", requested),
-			attribute.Int("files.kept", kept),
-		)
-		if requested > 0 {
-			mediaserver.RefreshInBackground(ctx, s.ms, "series", root, removed...)
+		span.SetAttributes(attribute.Int("files.requested", len(files)))
+		// From here on the delete goes through whatever becomes of the caller:
+		// measuring a long list of files on slow storage outlasts a client.
+		ctx = context.WithoutCancel(ctx)
+		if stat, err = removal.Identify(ctx, files); err != nil {
+			return otelx.RecordSpanError(span, err)
 		}
 	}
-	if err := s.db.DeleteTVShow(ctx, id); err != nil {
+	if err := s.db.DeleteTVShow(ctx, id, stat); err != nil {
 		if ent.IsNotFound(err) {
 			return otelx.RecordSpanError(
 				span,
@@ -765,7 +839,9 @@ func (s *Service) Delete(ctx context.Context, id uint32, opts DeleteOptions) err
 		}
 		return otelx.RecordSpanError(span, err)
 	}
-	s.download.RemoveTitleTorrents(ctx, torrents)
+	if opts.DeleteFiles {
+		s.removals.Start(ctx)
+	}
 	if s.posters != nil {
 		if err := s.posters.Remove("tvshows", id); err != nil {
 			slog.WarnContext(ctx, "poster cache eviction failed",
@@ -927,12 +1003,17 @@ func (s *Service) GrabSeasonRelease(
 		return otelx.RecordSpanError(span,
 			fmt.Errorf("season %d has no episodes", seasonNumber))
 	}
-	return s.grabPackAndMark(ctx, span, result, eps, replaceExisting)
+	return s.grabPackAndMark(
+		download.Scoped(ctx, downloadrecord.ScopeSeason),
+		span, result, eps, replaceExisting,
+	)
 }
 
 // GrabSeriesRelease dispatches a chosen whole-series (integral / multi-season)
 // release against the first wanted episode of the series and flips every wanted, aired
-// episode across all seasons to "downloading".
+// episode across all seasons to "downloading". The numbered seasons come
+// first, so the record is filed under a special only when nothing else is
+// wanted.
 func (s *Service) GrabSeriesRelease(
 	ctx context.Context,
 	seriesID uint32,
@@ -951,14 +1032,17 @@ func (s *Service) GrabSeriesRelease(
 		return otelx.RecordSpanError(span, err)
 	}
 	var eps []*ent.Episode
-	for _, se := range show.Edges.Seasons {
+	for _, se := range download.NumberedSeasonsFirst(show) {
 		eps = append(eps, se.Edges.Episodes...)
 	}
 	if len(eps) == 0 {
 		return otelx.RecordSpanError(span,
 			fmt.Errorf("series %d has no episodes", seriesID))
 	}
-	return s.grabPackAndMark(ctx, span, result, eps, replaceExisting)
+	return s.grabPackAndMark(
+		download.Scoped(ctx, downloadrecord.ScopeSeries),
+		span, result, eps, replaceExisting,
+	)
 }
 
 // wantedAiredEpisodes narrows eps to the ones grabPackAndMark's status-marking
@@ -1510,6 +1594,7 @@ type Manager interface {
 		ctx context.Context,
 		tvdbID uint32,
 		qualityProfile string,
+		preset string,
 	) (*ent.TVShow, error)
 	List(ctx context.Context, page, limit uint16) ([]*ent.TVShow, uint32, error)
 	FilterList(

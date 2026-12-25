@@ -254,11 +254,35 @@ func AlbumOfArtist(id uint32) predicate.Album {
 	return albumOfArtists([]uint32{id})
 }
 
+// albumOfArtists tests the owner column and the join table directly, each by
+// its index: through the edges, SQLite walks every album of the library and
+// looks its artists up one by one.
 func albumOfArtists(ids []uint32) predicate.Album {
-	return album.Or(
-		album.HasArtistWith(artist.IDIn(ids...)),
-		album.HasCoArtistsWith(artist.IDIn(ids...)),
-	)
+	return func(s *entsql.Selector) {
+		args := make([]any, len(ids))
+		for i, id := range ids {
+			args[i] = id
+		}
+		b := entsql.Dialect(s.Dialect())
+		co := b.Table(album.CoArtistsTable)
+		s.Where(entsql.Or(
+			entsql.In(s.C(album.ArtistColumn), args...),
+			entsql.In(
+				s.C(album.FieldID),
+				b.Select(co.C(album.CoArtistsPrimaryKey[1])).
+					From(co).
+					Where(entsql.In(co.C(album.CoArtistsPrimaryKey[0]), args...)),
+			),
+		))
+	}
+}
+
+// albumIDsOfArtists selects the ids of the albums listed under the artists.
+func albumIDsOfArtists(dialect string, ids []uint32) *entsql.Selector {
+	t := entsql.Dialect(dialect).Table(album.Table)
+	sel := entsql.Dialect(dialect).Select(t.C(album.FieldID)).From(t)
+	albumOfArtists(ids)(sel)
+	return sel
 }
 
 // ArtistAlbums is every album listed under the artist, owned then co-credited,
@@ -512,7 +536,7 @@ func (db *DB) AlbumIDsByMBID(
 // ListArtistsParams filters, sorts and pages the artist list. Status is
 // "wanted", "downloading", "available" or ""; Monitored is "monitored",
 // "unmonitored" or ""; Genre is an artist's genre or ""; Sort is "recent" or
-// "name".
+// "name", or "" for recent behind a Query's match rank (byArtistMatch).
 type ListArtistsParams struct {
 	Status    string
 	Monitored string
@@ -623,10 +647,14 @@ func artistFilters(p ListArtistsParams, skip facet) []predicate.Artist {
 					foldContains(s, artist.FieldName, p.Query),
 					foldContains(s, artist.FieldSortName, p.Query),
 					foldContains(s, artist.FieldGenre, p.Query),
+					foldAliasContains(s, p.Query),
 				))
 			},
 			artistHasAlbum(func(s *entsql.Selector) {
-				s.Where(foldContains(s, album.FieldTitle, p.Query))
+				s.Where(entsql.Or(
+					foldContains(s, album.FieldTitle, p.Query),
+					foldAliasContains(s, p.Query),
+				))
 			}),
 		))
 	}
@@ -634,14 +662,18 @@ func artistFilters(p ListArtistsParams, skip facet) []predicate.Artist {
 }
 
 // ListArtists returns one page of the filtered, sorted list with each artist's
-// albums loaded as tiles (no tracks, no credits), and how many artists the
-// filters match unless p.NoTotal.
+// albums loaded as tiles (selectAlbumTile's columns, no tracks, no credits),
+// a shared album with its artists, and how many artists the filters match
+// unless p.NoTotal.
 func (db *DB) ListArtists(
 	ctx context.Context,
 	p ListArtistsParams,
 ) ([]*ent.Artist, uint32, error) {
 	desc := p.Order == "desc"
 	var order []artist.OrderOption
+	if p.Sort == "" && p.Query != "" {
+		order = append(order, byArtistMatch(p.Query))
+	}
 	switch p.Sort {
 	case "name":
 		order = append(order, orderArtistName(desc))
@@ -665,13 +697,112 @@ func (db *DB) ListArtists(
 		Order(order...).
 		Offset(int(p.Offset)).
 		Limit(int(p.Limit)).
-		WithAlbums(withAlbumArtists).
-		WithCoAlbums(withAlbumArtists).
+		WithAlbums(selectAlbumTile).
+		WithCoAlbums(selectAlbumTile).
 		All(ctx)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list artists: %w", err)
 	}
+	if err := db.loadSharedAlbumArtists(ctx, rows); err != nil {
+		return nil, 0, err
+	}
 	return rows, numeric.SaturateU32(total), nil
+}
+
+// selectAlbumTile reads the columns an album tile shows. The genres, aliases
+// and tag overrides are JSON a page of long discographies would decode
+// thousands of times for nothing.
+func selectAlbumTile(q *ent.AlbumQuery) {
+	q.Select(
+		album.FieldID,
+		album.FieldMbid,
+		album.FieldTitle,
+		album.FieldType,
+		album.FieldReleaseDate,
+		album.FieldMonitored,
+		album.FieldStatus,
+		album.FieldFailureReason,
+		album.FieldMetadataFetchedAt,
+	)
+}
+
+// loadSharedAlbumArtists sets the owner and the co-artists of the rows' albums
+// that several library artists share, and leaves both unset on every other
+// album, whose only artist is the row it is listed under.
+func (db *DB) loadSharedAlbumArtists(ctx context.Context, rows []*ent.Artist) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	ids := make([]uint32, len(rows))
+	for i, r := range rows {
+		ids[i] = r.ID
+	}
+	nameOnly := func(q *ent.ArtistQuery) {
+		q.Select(artist.FieldID, artist.FieldMbid, artist.FieldName)
+	}
+	shared, err := db.client.Album.Query().
+		Where(albumOfArtists(ids), sharedAlbum()).
+		Select(album.FieldID).
+		WithArtist(nameOnly).
+		WithCoArtists(func(q *ent.ArtistQuery) {
+			nameOnly(q)
+			q.Order(ent.Asc(artist.FieldID))
+		}).
+		All(ctx)
+	if err != nil {
+		return fmt.Errorf("shared album artists: %w", err)
+	}
+	byID := make(map[uint32]*ent.Album, len(shared))
+	for _, a := range shared {
+		byID[a.ID] = a
+	}
+	for _, r := range rows {
+		for _, a := range ArtistAlbums(r) {
+			if s := byID[a.ID]; s != nil {
+				a.Edges.Artist, a.Edges.CoArtists = s.Edges.Artist, s.Edges.CoArtists
+			}
+		}
+	}
+	return nil
+}
+
+// sharedAlbum matches the albums with a co-artist, read from the join table
+// once: its key starts with the artist, so a lookup by album has no index.
+func sharedAlbum() predicate.Album {
+	return func(s *entsql.Selector) {
+		b := entsql.Dialect(s.Dialect())
+		co := b.Table(album.CoArtistsTable)
+		s.Where(entsql.In(
+			s.C(album.FieldID),
+			b.Select(co.C(album.CoArtistsPrimaryKey[1])).From(co),
+		))
+	}
+}
+
+// byArtistMatch ranks a search hit by its name: equal to the query, then
+// starting with it, then holding it (or its sort name, genre or an alias
+// does), then an artist found only through an album title. A palette asking for five artists
+// otherwise fills them with the newest ones whose album title holds the query
+// ("Shadow Moses" for "ado") and leaves out the artist named Ado.
+func byArtistMatch(query string) func(*entsql.Selector) {
+	return func(s *entsql.Selector) {
+		f := foldText(query)
+		name := "fold(" + s.C(artist.FieldName) + ")"
+		s.OrderExpr(entsql.ExprP(
+			"CASE WHEN "+name+" = ? THEN 0 WHEN "+name+" LIKE ? THEN 1 WHEN "+
+				name+" LIKE ? OR fold("+s.C(artist.FieldSortName)+") LIKE ? OR fold("+
+				s.C(
+					artist.FieldGenre,
+				)+") LIKE ? OR EXISTS (SELECT 1 FROM json_each("+
+				s.C(aliasesColumn)+") WHERE fold(value) LIKE ?) THEN 2 ELSE 3 END",
+			f,
+			f+"%",
+			"%"+f+"%",
+			"%"+f+"%",
+			"%"+f+"%",
+			"%"+f+"%",
+		))
+	}
 }
 
 // orderArtistName sorts by letter first, so "#" comes before A and each letter
@@ -819,15 +950,17 @@ func (db *DB) ArtistCounts(
 // AlbumRollup is what an album tile reports about its tracks without loading
 // them.
 type AlbumRollup struct {
-	TrackCount uint32
-	TracksHave uint32
-	Size       int64
-	Duration   uint32
+	TrackCount    uint32
+	TracksHave    uint32
+	TracksMissing uint32
+	Size          int64
+	Duration      uint32
 }
 
-// AlbumRollups tallies tracks, tracks holding a file, file bytes and runtime
-// per album for the given artists in two grouped queries, so a page of the
-// artist list costs two queries however many albums it shows.
+// AlbumRollups tallies tracks, tracks holding a file, monitored tracks without
+// one, file bytes and runtime per album listed under the given artists, in one
+// query however many albums they have: a track's files are summed first, so a
+// track holding two of them is still one track.
 func (db *DB) AlbumRollups(
 	ctx context.Context,
 	artistIDs []uint32,
@@ -836,71 +969,60 @@ func (db *DB) AlbumRollups(
 	if len(artistIDs) == 0 {
 		return out, nil
 	}
-	var trackRows []struct {
+	var rows []struct {
 		AlbumID  uint32 `sql:"album_id"`
-		N        uint32 `sql:"n"`
+		Tracks   uint32 `sql:"tracks"`
+		Have     uint32 `sql:"have"`
+		Missing  uint32 `sql:"missing"`
+		Size     int64  `sql:"size"`
 		Duration int64  `sql:"duration"`
 	}
 	err := db.client.Track.Query().
-		Where(track.HasAlbumWith(albumOfArtists(artistIDs))).
 		Modify(func(s *entsql.Selector) {
+			b := entsql.Dialect(s.Dialect())
+			t := b.Table(track.Table).As("rollup_track")
+			f := b.Table(mediafile.Table).As("rollup_file")
+			// size is NULL for a track without a file, which is what the
+			// outer counts test.
+			tracks := b.Select(
+				entsql.As(t.C(track.AlbumColumn), "album_id"),
+				t.C(track.FieldMonitored),
+				t.C(track.FieldDuration),
+				entsql.As("SUM("+f.C(mediafile.FieldSize)+")", "size"),
+			).
+				From(t).
+				LeftJoin(f).
+				On(t.C(track.FieldID), f.C(mediafile.TrackColumn)).
+				Where(entsql.In(
+					t.C(track.AlbumColumn),
+					albumIDsOfArtists(s.Dialect(), artistIDs),
+				)).
+				GroupBy(t.C(track.AlbumColumn), t.C(track.FieldID)).
+				As("rollup")
+			size, monitored := tracks.C("size"), tracks.C(track.FieldMonitored)
 			s.Select(
-				entsql.As(s.C(track.AlbumColumn), "album_id"),
-				entsql.As("COUNT(*)", "n"),
-				entsql.As(
-					"COALESCE(SUM("+s.C(track.FieldDuration)+"), 0)",
-					"duration",
-				),
-			).GroupBy(s.C(track.AlbumColumn))
+				tracks.C("album_id"),
+				entsql.As("COUNT(*)", "tracks"),
+				entsql.As("COUNT("+size+")", "have"),
+				entsql.As("SUM("+monitored+" AND "+size+" IS NULL)", "missing"),
+				entsql.As("COALESCE(SUM("+size+"), 0)", "size"),
+				entsql.As("SUM("+tracks.C(track.FieldDuration)+")", "duration"),
+			).
+				From(tracks).
+				GroupBy(tracks.C("album_id"))
 		}).
-		Scan(ctx, &trackRows)
+		Scan(ctx, &rows)
 	if err != nil {
-		return nil, fmt.Errorf("track rollup: %w", err)
+		return nil, fmt.Errorf("album rollups: %w", err)
 	}
-	for _, r := range trackRows {
+	for _, r := range rows {
 		out[r.AlbumID] = AlbumRollup{
-			TrackCount: r.N,
-			Duration:   numeric.SaturateU32(int(r.Duration)),
+			TrackCount:    r.Tracks,
+			TracksHave:    r.Have,
+			TracksMissing: r.Missing,
+			Size:          r.Size,
+			Duration:      numeric.SaturateU32(int(r.Duration)),
 		}
-	}
-
-	var fileRows []struct {
-		AlbumID uint32 `sql:"album_id"`
-		Have    uint32 `sql:"have"`
-		Size    int64  `sql:"size"`
-	}
-	err = db.client.Track.Query().
-		Where(
-			track.HasMediaFiles(),
-			track.HasAlbumWith(albumOfArtists(artistIDs)),
-		).
-		Modify(func(s *entsql.Selector) {
-			mf := entsql.Dialect(s.Dialect()).
-				Table(mediafile.Table).
-				As("rollup_file")
-			sizes := entsql.Dialect(s.Dialect()).
-				Select(
-					entsql.As(mf.C(mediafile.TrackColumn), "track_id"),
-					entsql.As("SUM("+mf.C(mediafile.FieldSize)+")", "size"),
-				).
-				From(mf).
-				GroupBy(mf.C(mediafile.TrackColumn)).
-				As("rollup_sizes")
-			s.Join(sizes).On(s.C(track.FieldID), sizes.C("track_id"))
-			s.Select(
-				entsql.As(s.C(track.AlbumColumn), "album_id"),
-				entsql.As("COUNT(*)", "have"),
-				entsql.As("COALESCE(SUM("+sizes.C("size")+"), 0)", "size"),
-			).GroupBy(s.C(track.AlbumColumn))
-		}).
-		Scan(ctx, &fileRows)
-	if err != nil {
-		return nil, fmt.Errorf("file rollup: %w", err)
-	}
-	for _, r := range fileRows {
-		a := out[r.AlbumID]
-		a.TracksHave, a.Size = r.Have, r.Size
-		out[r.AlbumID] = a
 	}
 	return out, nil
 }
@@ -1063,6 +1185,7 @@ func albumInUse() predicate.Album {
 			mediaevent.TypeDownloadFailed,
 			mediaevent.TypeDownloadCancelled,
 			mediaevent.TypeGrabWidened,
+			mediaevent.TypeDownloadReplaced,
 			mediaevent.TypeImported,
 			mediaevent.TypeImportFailed,
 			mediaevent.TypeImportHeldForReview,
@@ -1149,8 +1272,9 @@ func (db *DB) SetArtistDetails(
 
 // SetArtistMonitor stores the policy and applies it to the artist's existing
 // albums in one transaction (applyMonitorPolicy), clearing every album's
-// monitor_pinned: choosing a policy is starting over. It never touches album
-// status, and returns how many albums it monitored and unmonitored.
+// monitor_pinned: choosing a policy is starting over, so any policy but manual
+// also monitors every track again and settles the status of the albums that
+// had one cut. It returns how many albums it monitored and unmonitored.
 func (db *DB) SetArtistMonitor(
 	ctx context.Context,
 	id uint32,
@@ -1172,6 +1296,25 @@ func (db *DB) SetArtistMonitor(
 		SetMonitorPinned(false).Exec(ctx); err != nil {
 		tx.Rollback()
 		return 0, 0, err
+	}
+	if monitor != artist.MonitorManual {
+		cut, err := tx.Album.Query().
+			Where(owned, album.HasTracksWith(track.Monitored(false))).
+			IDs(ctx)
+		if err != nil {
+			tx.Rollback()
+			return 0, 0, err
+		}
+		if err := monitorAllTracks(ctx, tx.Client(), owned); err != nil {
+			tx.Rollback()
+			return 0, 0, err
+		}
+		for _, albumID := range cut {
+			if err := settleAlbumStatus(ctx, tx.Client(), albumID); err != nil {
+				tx.Rollback()
+				return 0, 0, err
+			}
+		}
 	}
 	on, off, err := applyMonitorPolicy(
 		ctx,
@@ -1222,8 +1365,9 @@ func (db *DB) ReapplyMonitorPolicies(
 // applyMonitorPolicy sets the monitored flag of the owned albums from the
 // policy: all monitors the albums of the listed types, future those of them
 // that are undated or not yet released, none nothing, and manual leaves the
-// flags alone. It returns how many flags it turned on and off; an album
-// already in the wanted state is not counted.
+// flags alone. An album it monitors has every track monitored. It returns how
+// many flags it turned on and off; an album already in the wanted state is not
+// counted.
 func applyMonitorPolicy(
 	ctx context.Context,
 	c *ent.Client,
@@ -1251,8 +1395,12 @@ func applyMonitorPolicy(
 	default:
 		return 0, 0, fmt.Errorf("unknown monitor policy %q", policy)
 	}
+	turnedOn := album.And(owned, want, album.Monitored(false))
+	if err := monitorAllTracks(ctx, c, turnedOn); err != nil {
+		return 0, 0, err
+	}
 	on, err := c.Album.Update().
-		Where(owned, want, album.Monitored(false)).
+		Where(turnedOn).
 		SetMonitored(true).Save(ctx)
 	if err != nil {
 		return 0, 0, err
@@ -1284,15 +1432,139 @@ func (db *DB) SetArtistQualityProfile(
 	return db.client.Artist.UpdateOneID(id).SetQualityProfile(profile).Exec(ctx)
 }
 
+// SetAlbumMonitored sets the flag by hand and pins it. Monitoring the album
+// monitors every one of its tracks and settles its status in the same
+// transaction.
 func (db *DB) SetAlbumMonitored(
 	ctx context.Context,
 	id uint32,
 	monitored bool,
 ) error {
-	return db.client.Album.UpdateOneID(id).
+	tx, err := db.client.Tx(ctx)
+	if err != nil {
+		return err
+	}
+	if err := tx.Album.UpdateOneID(id).
 		SetMonitored(monitored).
 		SetMonitorPinned(true).
-		Exec(ctx)
+		Exec(ctx); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if monitored {
+		if err := monitorAllTracks(ctx, tx.Client(), album.ID(id)); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := settleAlbumStatus(ctx, tx.Client(), id); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// SetTrackMonitored monitors or cuts one track and settles its album's status
+// in one transaction, pinning the album's flag like SetAlbumMonitored.
+// Monitoring a track of an unmonitored album monitors the album with that
+// track alone (tracks_picked); cutting a track of an unmonitored album changes
+// nothing.
+func (db *DB) SetTrackMonitored(
+	ctx context.Context,
+	id uint32,
+	monitored bool,
+) error {
+	tx, err := db.client.Tx(ctx)
+	if err != nil {
+		return err
+	}
+	if err := setTrackMonitored(ctx, tx.Client(), id, monitored); err != nil {
+		tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+func setTrackMonitored(
+	ctx context.Context,
+	c *ent.Client,
+	id uint32,
+	monitored bool,
+) error {
+	tr, err := c.Track.Query().Where(track.ID(id)).WithAlbum().Only(ctx)
+	if err != nil {
+		return err
+	}
+	al := tr.Edges.Album
+	if !monitored && !al.Monitored {
+		return nil
+	}
+	siblings := track.And(track.HasAlbumWith(album.ID(al.ID)), track.IDNEQ(id))
+	u := c.Album.UpdateOneID(al.ID).SetMonitorPinned(true)
+	switch {
+	case !monitored:
+		others, err := c.Track.Query().
+			Where(siblings, track.Monitored(true)).
+			Exist(ctx)
+		if err != nil {
+			return fmt.Errorf(
+				"look for a monitored track of album %d: %w",
+				al.ID,
+				err,
+			)
+		}
+		// The last monitored track keeps its flag and the album goes
+		// unmonitored instead: an album whose tracks were all cut would read
+		// as complete.
+		if !others {
+			u.SetMonitored(false)
+			break
+		}
+		if err := c.Track.UpdateOneID(id).SetMonitored(false).Exec(ctx); err != nil {
+			return fmt.Errorf("unmonitor track %d: %w", id, err)
+		}
+	case !al.Monitored:
+		if err := c.Track.Update().
+			Where(siblings).
+			SetMonitored(false).
+			Exec(ctx); err != nil {
+			return fmt.Errorf("unmonitor the tracks of album %d: %w", al.ID, err)
+		}
+		if err := c.Track.UpdateOneID(id).SetMonitored(true).Exec(ctx); err != nil {
+			return fmt.Errorf("monitor track %d: %w", id, err)
+		}
+		u.SetMonitored(true).SetTracksPicked(true)
+	default:
+		if err := c.Track.UpdateOneID(id).SetMonitored(true).Exec(ctx); err != nil {
+			return fmt.Errorf("monitor track %d: %w", id, err)
+		}
+	}
+	if err := u.Exec(ctx); err != nil {
+		return fmt.Errorf("update album %d: %w", al.ID, err)
+	}
+	return settleAlbumStatus(ctx, c, al.ID)
+}
+
+// monitorAllTracks monitors every track of the albums and clears their
+// tracks_picked.
+func monitorAllTracks(
+	ctx context.Context,
+	c *ent.Client,
+	albums predicate.Album,
+) error {
+	if err := c.Track.Update().
+		Where(track.HasAlbumWith(albums), track.Monitored(false)).
+		SetMonitored(true).
+		Exec(ctx); err != nil {
+		return fmt.Errorf("monitor every track: %w", err)
+	}
+	if err := c.Album.Update().
+		Where(albums, album.TracksPicked(true)).
+		SetTracksPicked(false).
+		Exec(ctx); err != nil {
+		return fmt.Errorf("clear tracks_picked: %w", err)
+	}
+	return nil
 }
 
 // SetAlbumStatus moves the album to `to` only while it is in one of the from
@@ -1318,8 +1590,12 @@ func (db *DB) SetAlbumStatus(
 // co-artist: an album that is still another artist's is not deleted with this
 // one, and its files stay where they are. It returns the moved albums' ids.
 // The download records of what is deleted stay, settled in the same
-// transaction (SettleOwnerlessRecords).
-func (db *DB) DeleteArtist(ctx context.Context, id uint32) ([]uint32, error) {
+// transaction (SettleOwnerlessRecords). stat is DeleteMovie's.
+func (db *DB) DeleteArtist(
+	ctx context.Context,
+	id uint32,
+	stat FileStat,
+) ([]uint32, error) {
 	tx, err := db.client.Tx(ctx)
 	if err != nil {
 		return nil, err
@@ -1346,6 +1622,11 @@ func (db *DB) DeleteArtist(ctx context.Context, id uint32) ([]uint32, error) {
 		}
 		moved = append(moved, a.ID)
 	}
+	// After the hand-over, so a shared album's files are not among them.
+	if err := oweTitle(ctx, tx.Client(), TitleArtist, id, stat); err != nil {
+		tx.Rollback()
+		return nil, err
+	}
 	if err := tx.Artist.DeleteOneID(id).Exec(ctx); err != nil {
 		tx.Rollback()
 		return nil, err
@@ -1357,15 +1638,26 @@ func (db *DB) DeleteArtist(ctx context.Context, id uint32) ([]uint32, error) {
 	return moved, tx.Commit()
 }
 
+// DeleteAlbum deletes one album with its tracks and their file rows, and
+// dismisses its download records still in flight, in one transaction. stat is
+// DeleteMovie's.
+func (db *DB) DeleteAlbum(ctx context.Context, id uint32, stat FileStat) error {
+	return db.deleteTitle(ctx, TitleAlbum, id, stat, func(c *ent.Client) error {
+		return c.Album.DeleteOneID(id).Exec(ctx)
+	})
+}
+
 // SetAlbumHydration stores one album's release call in a transaction: the
 // album-level facts, its tracks (updated in place by disc and position, so a
 // track already holding a file keeps it, and one the release no longer
 // lists is deleted unless it holds a file), the featuring credits of every
 // track and, when CreditsComplete, the album's credits and performers, the
 // tracks' writers and the studio. It stamps metadata_fetched_at, and
-// credits_fetched_at when the credits landed. It never touches monitored, and
-// touches status only to settle an album the new track list completes (see
-// settleCompletedAlbum).
+// credits_fetched_at when the credits landed. A track it creates is monitored
+// unless the album was picked by a track (tracks_picked); an album left with no
+// monitored track goes unmonitored with every track monitored. It touches
+// status only to settle the album against its new track list (see
+// settleAlbumStatus).
 func (db *DB) SetAlbumHydration(
 	ctx context.Context,
 	albumID uint32,
@@ -1400,7 +1692,8 @@ func (db *DB) SetAlbumHydration(
 		u = u.SetStudio(p.Studio).SetCreditsFetchedAt(at).
 			SetCreditsVersion(library.MusicCreditsVersion)
 	}
-	if err := u.Exec(ctx); err != nil {
+	al, err := u.Save(ctx)
+	if err != nil {
 		tx.Rollback()
 		return err
 	}
@@ -1443,6 +1736,7 @@ func (db *DB) SetAlbumHydration(
 				SetDuration(t.Duration).
 				SetBonus(t.Bonus).
 				SetArtistCredit(t.ArtistCredit).
+				SetMonitored(!al.TracksPicked).
 				SetAlbumID(albumID).
 				Save(ctx)
 			if err != nil {
@@ -1535,6 +1829,11 @@ func (db *DB) SetAlbumHydration(
 		}
 	}
 
+	if err := unmonitorAllCutAlbum(ctx, c, albumID); err != nil {
+		tx.Rollback()
+		return err
+	}
+
 	if p.CreditsComplete {
 		if _, err := c.MusicCredit.Delete().Where(
 			entsql.FieldEQ(musiccredit.AlbumColumn, albumID),
@@ -1565,21 +1864,54 @@ func (db *DB) SetAlbumHydration(
 			}
 		}
 	}
-	if err := settleCompletedAlbum(ctx, c, albumID); err != nil {
+	if err := settleAlbumStatus(ctx, c, albumID); err != nil {
 		tx.Rollback()
 		return err
 	}
 	return tx.Commit()
 }
 
-// settleCompletedAlbum moves a wanted or failed album whose every track now
-// holds a file to available, clearing its failure reason. A re-hydration is
-// what completes it: a person re-picking the edition the files are of, or a
-// refresh dropping a track nobody holds. Without it the album would keep its
-// old status — a failed one would stay failed with an error about tracks it no
-// longer lacks, and nothing searches a failed album, so it would never move. An
-// album in flight is left to its record, and one this hydration leaves
-// incomplete keeps its status.
+// unmonitorAllCutAlbum unmonitors an album left with tracks but none
+// monitored, which would otherwise read as complete, and monitors every track
+// for whoever turns it back on. Its status is settled against those tracks: an
+// available album whose cut tracks held no file goes back to wanted, which
+// nothing searches while it is unmonitored.
+func unmonitorAllCutAlbum(
+	ctx context.Context,
+	c *ent.Client,
+	albumID uint32,
+) error {
+	allCut, err := c.Album.Query().
+		Where(
+			album.ID(albumID),
+			album.HasTracks(),
+			album.Not(album.HasTracksWith(track.Monitored(true))),
+		).
+		Exist(ctx)
+	if err != nil {
+		return fmt.Errorf("look for a monitored track of album %d: %w", albumID, err)
+	}
+	if !allCut {
+		return nil
+	}
+	if err := monitorAllTracks(ctx, c, album.ID(albumID)); err != nil {
+		return err
+	}
+	if err := c.Album.UpdateOneID(albumID).
+		SetMonitored(false).
+		Exec(ctx); err != nil {
+		return fmt.Errorf("unmonitor album %d: %w", albumID, err)
+	}
+	return settleAlbumStatus(ctx, c, albumID)
+}
+
+// settleCompletedAlbum moves a wanted or failed album whose every monitored
+// track now holds a file to available, clearing its failure reason. A
+// re-hydration is what completes it: a person re-picking the edition the files
+// are of, or a refresh dropping a track nobody holds. Without it the album
+// would keep its old status — a failed one would stay failed with an error
+// about tracks it no longer lacks, and nothing searches a failed album, so it
+// would never move. An album in flight is left to its record.
 func settleCompletedAlbum(
 	ctx context.Context,
 	c *ent.Client,
@@ -1595,6 +1927,31 @@ func settleCompletedAlbum(
 		ClearFailureReason().
 		Exec(ctx); err != nil {
 		return fmt.Errorf("settle completed album %d: %w", albumID, err)
+	}
+	return nil
+}
+
+// settleAlbumStatus moves the album to available once complete
+// (settleCompletedAlbum) and from available back to wanted when it is not. An
+// album in flight is left to its record, and an incomplete failed one stays
+// failed.
+func settleAlbumStatus(
+	ctx context.Context,
+	c *ent.Client,
+	albumID uint32,
+) error {
+	if err := settleCompletedAlbum(ctx, c, albumID); err != nil {
+		return err
+	}
+	if err := c.Album.Update().
+		Where(
+			album.ID(albumID),
+			album.StatusEQ(album.StatusAvailable),
+			album.Not(completeAlbum()),
+		).
+		SetStatus(album.StatusWanted).
+		Exec(ctx); err != nil {
+		return fmt.Errorf("return incomplete album %d to wanted: %w", albumID, err)
 	}
 	return nil
 }
@@ -1701,8 +2058,17 @@ func (db *DB) ListAlbumsAwaitingCredits(
 // keeps its row wherever the edition places it, since the row carries its file,
 // marks and overrides. A position alone only names whatever song an edition puts
 // there, so a row holding a file changes recording there only under the same
-// title, as when MusicBrainz merges two recordings: anything looser would leave
-// the file under another song's title.
+// title (library.TrackTitleIs, the importer's own rule, a guest credit
+// written into either title set aside), as when MusicBrainz merges two
+// recordings or one edition credits the song to another recording: anything
+// looser would leave the file under another song's title. That held row outranks an empty one carrying the listed
+// recording, which has nothing to keep and is left over, or the file would stay
+// on a row the release no longer lists beside an empty twin in its place.
+// A held row whose title the edition lists nowhere at its own position follows
+// that title to wherever the edition lists it, still under another recording:
+// Results May Vary's digital edition inserts Take It Home at 9 and credits the
+// six songs after it to other recordings, and their files stayed on six rows
+// the release no longer listed beside six empty twins one place further.
 func matchStoredTracks(
 	stored []*ent.Track,
 	listed []TrackSeed,
@@ -1713,6 +2079,13 @@ func matchStoredTracks(
 	}
 	sameSlot := func(s TrackSeed, r *ent.Track) bool {
 		return s.Disc == r.Disc && s.Position == r.Position
+	}
+	sameTitle := func(s TrackSeed, r *ent.Track) bool {
+		return s.Title == r.Title ||
+			slices.ContainsFunc(
+				append([]string{s.Title}, s.Aliases...),
+				func(title string) bool { return library.TrackTitleIs(r, title) },
+			)
 	}
 	matched := make([]*ent.Track, len(listed))
 	free := slices.Clone(stored)
@@ -1738,12 +2111,17 @@ func matchStoredTracks(
 		return held(r) && sameRecording(s, r)
 	})
 	take(func(s TrackSeed, r *ent.Track) bool {
+		return held(r) && sameSlot(s, r) && sameTitle(s, r)
+	})
+	take(func(s TrackSeed, r *ent.Track) bool {
+		return held(r) && sameTitle(s, r)
+	})
+	take(func(s TrackSeed, r *ent.Track) bool {
 		return sameRecording(s, r) && sameSlot(s, r)
 	})
 	take(sameRecording)
 	take(func(s TrackSeed, r *ent.Track) bool {
-		return sameSlot(s, r) && (!held(r) || s.Title == r.Title ||
-			library.TitleMatchesStrict(s.Title, r.Title))
+		return !held(r) && sameSlot(s, r)
 	})
 	return matched, free
 }

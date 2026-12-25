@@ -30,7 +30,7 @@ Pick the right one — check the year, posters help — and choose a **Quality p
 Confirm, and the film lands in your library as **Wanted** and monitored, which means Streamline actively hunts for it; switch that off with the bookmark on its page. Streamline searches on a schedule, not on the spot, so nothing happens instantly.
 
 > [!TIP]
-> Impatient? Open the film and pick **Search for releases** in its actions menu to search right away instead of waiting for the next scheduled pass.
+> Impatient? Open the film and click **Auto search** to search right away instead of waiting for the next scheduled pass. See [Two searches](#two-searches).
 
 ---
 
@@ -127,9 +127,22 @@ So the expected latency for a brand-new release is *minutes*, and for something 
 
 ---
 
+## Two searches
+
+Every title's page has the same two buttons, side by side on a computer and in the bar at the bottom of the screen on a phone:
+
+- **Auto search** searches the indexers, picks the best release the quality profile accepts and downloads it, without asking. It is there only while something is missing, with the number of missing episodes, releases or volumes where a page can miss several.
+- **Manual search…** opens the list of releases and lets you pick one. It is always there.
+
+An automatic search says how it ended. A grab shows a message with the release's name. Otherwise a line beside the buttons says that no release was suitable, that no indexer answered, or that the download was refused, with a link to the list or a button to try again. When no answer came after two minutes the line says so, and the result will be in the title's **History** tab.
+
+A show's **Auto search** covers every season at once, so seasons and episodes only have a manual search. A book series has only the automatic one, and each missing volume carries its own manual search in the **Volumes** tab.
+
+---
+
 ## Searching manually
 
-Automation not finding it? Open the title and click **Manual search** — this runs a live query against every enabled indexer and shows you what came back:
+Automation not finding it? Open the title and click **Manual search…** — this runs a live query against every enabled indexer and shows you what came back:
 
 [![Manual search](https://raw.githubusercontent.com/DataHearth/streamline/main/docs/assets/manual-search.png)](https://raw.githubusercontent.com/DataHearth/streamline/main/docs/assets/manual-search.png)
 
@@ -151,9 +164,11 @@ When an episode search hides packs that *did* cover the episode, it says so abov
 
 An episode search also drops releases whose name carries no season and no episode at all — a tracker that lists a torrent under the bare show title tells you nothing about what is in it. Anime releases using absolute numbering (`Show - 18`) and daily shows using a date (`Show 2011.09.25`) are kept for a regular season's episode, since those never spell `SxxExx`; a special's (season 0) search drops them, since a special has no absolute number and a date alone doesn't tell a special from an episode.
 
+Specials (season 0) are usually released under their own title and no number at all (`Harbor.Watch.2005.The.Day.of.the.Storm.1080p.BluRay`). A special's search therefore also asks your indexers for the show's title followed by the special's, and keeps a release only when its name is the show's name (any of its known titles), optionally a year, then exactly the special's title, up to the resolution or source tag. Case, accents, punctuation, a leading article, `&` against `and` and `Part One` against `Part 1` do not matter; anything else after the title does, so a trailer, a soundtrack, `Part 10` or a longer title is not taken for it. A trailing `Special`, a year or a tag such as `Extended` may differ between the release and your library as long as no other special of the show could be meant: with `Christmas Special` and `Christmas Special 2012` both in the library, each release goes to the one it spells exactly, and a release for `2011` goes to neither. Two specials with the same title are never matched this way. A year in the release must be the year the special aired, exactly: with one `Christmas Special` in your library that aired in 2012, `Show.Christmas.Special.2016` is left alone, and so is `Show.2016.Christmas.Special` unless 2016 is the year the show itself started. A special with no air date is matched whatever year the release carries. A title that names nothing in particular (`Episode 3`, `Pilot`, `Extras`, a kind of special such as `Recap`, `Preview`, `Interview`, `Making Of` or `Behind the Scenes`, or fewer than four characters) is never searched or matched this way. One case a name cannot settle: when the show's title followed by the special's is also the name of another work (a show `Avatar` with a special titled `The Last Airbender`), a release of that other work with no number and no year in its name is taken for the special. A release numbered like the special you are searching (`S00E05`) but titled as another special of the show stays in the list for you to pick, and the automatic search leaves it alone, since trackers number specials their own way. The automatic missing search applies the same rules, so a monitored special is grabbed when no tracker numbers it. A special filed under a regular season (`Show.S05.Special.The.Title`, or `Show.S11E00.The.Title`) is found the same way and is not read as that season's pack; a pack that merely ships its specials stays a pack (`S01 + Special`, `S05.Specials`, `S01.Special.Edition`, `S01.Special.Features`).
+
 The season and episode tabs both know the French spellings: `Saison 04` counts as a season token, and a `Complete` / `Complète` tag attached to a named season (`S05 Complete`, `Saison 04 Complète`) is read as that season's pack rather than as a whole-series pack.
 
-From the **Episodes** tab, the season header has its own **Search season** button, which opens the release search already scoped to the season you are looking at.
+From the **Episodes** tab, the season header has its own **Manual search…** button, which opens the release search already scoped to the season you are looking at.
 
 ---
 
@@ -211,7 +226,9 @@ There is no undo, because none is needed — changing the match back is the same
 Deleting a title also clears its cached posters. Its downloads stay in **History**, without a link to a title, and a download of it that had not finished importing is closed. The torrents themselves depend on what you answered:
 
 - **Files kept**: the torrents stay in the download client and keep seeding. Streamline still knows them, so they do not come back under *Needs attention* as torrents to identify, and the built-in client still removes them once they have seeded enough.
-- **Files deleted too**: every torrent of the title is removed from its download client **with the data it downloaded**, season packs and downloads in progress included. With hardlink or copy imports that data is the other copy of what you asked to delete, so the space is freed. The removal happens in the background, just after the title disappears; a client that is switched off or unreachable keeps its torrents, which you can remove from the **Torrents** page or the client. A torrent another title of your library also came from is left alone.
+- **Files deleted too**: every torrent of the title is removed from its download client **with the data it downloaded**, season packs and downloads in progress included. With hardlink or copy imports that data is the other copy of what you asked to delete, so the space is freed. The removal happens in the background, just after the title disappears. A client that cannot be reached is asked again every minute; one that is disabled keeps its torrents, which you can remove from the **Torrents** page or the client. A torrent another title of your library also came from is left alone.
+
+The files themselves also go in the background, just after the title disappears. What could not be deleted yet, because Streamline was stopped in the middle, the library folder is offline or a file refuses to go, is tried again at the next start and every minute until it is gone, and the log names the file and the reason. Streamline deletes only the file the title had: if you add the title again and it is imported to the same place, or something else puts another file there, that file stays.
 
 To act on many titles at once, tick their posters (hover for the checkbox; on a phone, press and hold one, then tap the others), or use the toolbar's **Select all** for everything the current filters match. The bar that appears monitors, unmonitors, searches, changes the quality profile, renames, refreshes or removes the whole selection. The Music and Books pages select the same way, except that Books has no monitor buttons, a book following two formats.
 

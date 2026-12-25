@@ -89,7 +89,9 @@ func (db *DB) CreateMovie(
 	// Re-read rather than hand back the row the transaction built: an entity
 	// carries the client it was created with, and a committed tx's client
 	// errors on every later query through it. CreateTVShow does the same.
-	return db.FindMovieByID(ctx, m.ID)
+	// The read ignores a cancelled request for the same reason as there: the
+	// movie is committed and the caller must get it back.
+	return db.FindMovieByID(context.WithoutCancel(ctx), m.ID)
 }
 
 func (db *DB) FindMovieByID(ctx context.Context, id uint32) (*ent.Movie, error) {
@@ -296,8 +298,11 @@ func (db *DB) ListEligibleMoviesForSync(
 		All(ctx)
 }
 
-func (db *DB) DeleteMovie(ctx context.Context, id uint32) error {
-	return db.deleteTitle(ctx, func(c *ent.Client) error {
+// DeleteMovie deletes the movie, its file rows and history with it. A non-nil
+// stat is a delete with its files: they and the movie's torrents are owed a
+// removal from the same transaction on.
+func (db *DB) DeleteMovie(ctx context.Context, id uint32, stat FileStat) error {
+	return db.deleteTitle(ctx, TitleMovie, id, stat, func(c *ent.Client) error {
 		return c.Movie.DeleteOneID(id).Exec(ctx)
 	})
 }

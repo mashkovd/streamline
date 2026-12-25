@@ -27,6 +27,7 @@ var (
 		{Name: "aliases", Type: field.TypeJSON, Nullable: true},
 		{Name: "monitored", Type: field.TypeBool, Default: true},
 		{Name: "monitor_pinned", Type: field.TypeBool, Default: false},
+		{Name: "tracks_picked", Type: field.TypeBool, Default: false},
 		{Name: "tags_managed", Type: field.TypeBool, Default: true},
 		{Name: "art_sidecar_hash", Type: field.TypeString, Nullable: true},
 		{Name: "tag_overrides", Type: field.TypeJSON, Nullable: true},
@@ -52,7 +53,7 @@ var (
 		ForeignKeys: []*schema.ForeignKey{
 			{
 				Symbol:     "albums_artists_albums",
-				Columns:    []*schema.Column{AlbumsColumns[31]},
+				Columns:    []*schema.Column{AlbumsColumns[32]},
 				RefColumns: []*schema.Column{ArtistsColumns[0]},
 				OnDelete:   schema.Cascade,
 			},
@@ -61,17 +62,17 @@ var (
 			{
 				Name:    "album_artist_albums",
 				Unique:  false,
-				Columns: []*schema.Column{AlbumsColumns[31]},
+				Columns: []*schema.Column{AlbumsColumns[32]},
 			},
 			{
-				Name:    "album_status",
+				Name:    "album_status_monitored_release_date",
 				Unique:  false,
-				Columns: []*schema.Column{AlbumsColumns[21]},
+				Columns: []*schema.Column{AlbumsColumns[22], AlbumsColumns[14], AlbumsColumns[9]},
 			},
 			{
 				Name:    "album_metadata_fetched_at",
 				Unique:  false,
-				Columns: []*schema.Column{AlbumsColumns[28]},
+				Columns: []*schema.Column{AlbumsColumns[29]},
 			},
 		},
 	}
@@ -515,6 +516,8 @@ var (
 		{Name: "download_client_name", Type: field.TypeString, Nullable: true},
 		{Name: "replace_mode", Type: field.TypeEnum, Enums: []string{"none", "upgrades", "all"}, Default: "none"},
 		{Name: "hold_reasons", Type: field.TypeJSON, Nullable: true},
+		{Name: "held_build", Type: field.TypeString, Nullable: true},
+		{Name: "reverified_reasons", Type: field.TypeJSON, Nullable: true},
 		{Name: "verification_bypassed", Type: field.TypeBool, Default: false},
 		{Name: "track_assignments", Type: field.TypeJSON, Nullable: true},
 		{Name: "folder_assignments", Type: field.TypeJSON, Nullable: true},
@@ -522,8 +525,17 @@ var (
 		{Name: "selected_bytes", Type: field.TypeInt64, Nullable: true},
 		{Name: "selection_state", Type: field.TypeEnum, Enums: []string{"pending", "applied", "unsupported", "skipped"}, Default: "skipped"},
 		{Name: "book_kind", Type: field.TypeEnum, Nullable: true, Enums: []string{"ebook", "audiobook"}},
+		{Name: "scope", Type: field.TypeEnum, Nullable: true, Enums: []string{"episode", "season", "series"}},
 		{Name: "rejected", Type: field.TypeBool, Default: false},
+		{Name: "rejected_at", Type: field.TypeTime, Nullable: true},
+		{Name: "rejected_reason", Type: field.TypeEnum, Nullable: true, Enums: []string{"held", "by_hand", "unusable", "stalled"}},
 		{Name: "uploaded", Type: field.TypeBool, Default: false},
+		{Name: "progress_bytes", Type: field.TypeInt64, Default: 0},
+		{Name: "idle_seconds", Type: field.TypeUint32, Default: 0},
+		{Name: "automatic", Type: field.TypeBool, Default: false},
+		{Name: "replacements", Type: field.TypeUint8, Default: 0},
+		{Name: "replace_searched_at", Type: field.TypeTime, Nullable: true},
+		{Name: "replaced_by", Type: field.TypeString, Nullable: true},
 		{Name: "album_download_records", Type: field.TypeUint32, Nullable: true},
 		{Name: "artist_download_records", Type: field.TypeUint32, Nullable: true},
 		{Name: "book_download_records", Type: field.TypeUint32, Nullable: true},
@@ -539,37 +551,37 @@ var (
 		ForeignKeys: []*schema.ForeignKey{
 			{
 				Symbol:     "download_records_albums_download_records",
-				Columns:    []*schema.Column{DownloadRecordsColumns[26]},
+				Columns:    []*schema.Column{DownloadRecordsColumns[37]},
 				RefColumns: []*schema.Column{AlbumsColumns[0]},
 				OnDelete:   schema.SetNull,
 			},
 			{
 				Symbol:     "download_records_artists_download_records",
-				Columns:    []*schema.Column{DownloadRecordsColumns[27]},
+				Columns:    []*schema.Column{DownloadRecordsColumns[38]},
 				RefColumns: []*schema.Column{ArtistsColumns[0]},
 				OnDelete:   schema.SetNull,
 			},
 			{
 				Symbol:     "download_records_books_download_records",
-				Columns:    []*schema.Column{DownloadRecordsColumns[28]},
+				Columns:    []*schema.Column{DownloadRecordsColumns[39]},
 				RefColumns: []*schema.Column{BooksColumns[0]},
 				OnDelete:   schema.SetNull,
 			},
 			{
 				Symbol:     "download_records_episodes_anchored_download_records",
-				Columns:    []*schema.Column{DownloadRecordsColumns[29]},
+				Columns:    []*schema.Column{DownloadRecordsColumns[40]},
 				RefColumns: []*schema.Column{EpisodesColumns[0]},
 				OnDelete:   schema.SetNull,
 			},
 			{
 				Symbol:     "download_records_movies_download_records",
-				Columns:    []*schema.Column{DownloadRecordsColumns[30]},
+				Columns:    []*schema.Column{DownloadRecordsColumns[41]},
 				RefColumns: []*schema.Column{MoviesColumns[0]},
 				OnDelete:   schema.SetNull,
 			},
 			{
 				Symbol:     "download_records_tracks_download_records",
-				Columns:    []*schema.Column{DownloadRecordsColumns[31]},
+				Columns:    []*schema.Column{DownloadRecordsColumns[42]},
 				RefColumns: []*schema.Column{TracksColumns[0]},
 				OnDelete:   schema.SetNull,
 			},
@@ -578,7 +590,7 @@ var (
 			{
 				Name:    "downloadrecord_selection_state",
 				Unique:  false,
-				Columns: []*schema.Column{DownloadRecordsColumns[22]},
+				Columns: []*schema.Column{DownloadRecordsColumns[24]},
 			},
 			{
 				Name:    "downloadrecord_status",
@@ -598,32 +610,32 @@ var (
 			{
 				Name:    "downloadrecord_movie_download_records",
 				Unique:  false,
-				Columns: []*schema.Column{DownloadRecordsColumns[30]},
+				Columns: []*schema.Column{DownloadRecordsColumns[41]},
 			},
 			{
 				Name:    "downloadrecord_episode_download_records",
 				Unique:  false,
-				Columns: []*schema.Column{DownloadRecordsColumns[29]},
+				Columns: []*schema.Column{DownloadRecordsColumns[40]},
 			},
 			{
 				Name:    "downloadrecord_artist_download_records",
 				Unique:  false,
-				Columns: []*schema.Column{DownloadRecordsColumns[27]},
+				Columns: []*schema.Column{DownloadRecordsColumns[38]},
 			},
 			{
 				Name:    "downloadrecord_album_download_records",
 				Unique:  false,
-				Columns: []*schema.Column{DownloadRecordsColumns[26]},
+				Columns: []*schema.Column{DownloadRecordsColumns[37]},
 			},
 			{
 				Name:    "downloadrecord_track_download_records",
 				Unique:  false,
-				Columns: []*schema.Column{DownloadRecordsColumns[31]},
+				Columns: []*schema.Column{DownloadRecordsColumns[42]},
 			},
 			{
 				Name:    "downloadrecord_book_download_records",
 				Unique:  false,
-				Columns: []*schema.Column{DownloadRecordsColumns[28]},
+				Columns: []*schema.Column{DownloadRecordsColumns[39]},
 			},
 		},
 	}
@@ -643,7 +655,7 @@ var (
 		{Name: "last_search_at", Type: field.TypeTime, Nullable: true},
 		{Name: "tvdb_id", Type: field.TypeUint32, Nullable: true, Default: 0},
 		{Name: "credits_fetched_at", Type: field.TypeTime, Nullable: true},
-		{Name: "status", Type: field.TypeEnum, Enums: []string{"wanted", "downloading", "importing", "paused", "available", "skipped"}, Default: "wanted"},
+		{Name: "status", Type: field.TypeEnum, Enums: []string{"wanted", "downloading", "importing", "paused", "available"}, Default: "wanted"},
 		{Name: "season_episodes", Type: field.TypeUint32},
 	}
 	// EpisodesTable holds the schema information for the "episodes" table.
@@ -666,11 +678,27 @@ var (
 				Columns: []*schema.Column{EpisodesColumns[15]},
 			},
 			{
-				Name:    "episode_status",
+				Name:    "episode_status_monitored_air_date_season_episodes",
 				Unique:  false,
-				Columns: []*schema.Column{EpisodesColumns[14]},
+				Columns: []*schema.Column{EpisodesColumns[14], EpisodesColumns[7], EpisodesColumns[6], EpisodesColumns[15]},
 			},
 		},
+	}
+	// FileRemovalsColumns holds the columns for the "file_removals" table.
+	FileRemovalsColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeUint32, Increment: true},
+		{Name: "create_time", Type: field.TypeTime},
+		{Name: "update_time", Type: field.TypeTime},
+		{Name: "path", Type: field.TypeString, Unique: true},
+		{Name: "root", Type: field.TypeEnum, Enums: []string{"movies", "series", "music", "ebooks", "audiobooks"}},
+		{Name: "size", Type: field.TypeInt64, Nullable: true},
+		{Name: "mtime", Type: field.TypeInt64, Nullable: true},
+	}
+	// FileRemovalsTable holds the schema information for the "file_removals" table.
+	FileRemovalsTable = &schema.Table{
+		Name:       "file_removals",
+		Columns:    FileRemovalsColumns,
+		PrimaryKey: []*schema.Column{FileRemovalsColumns[0]},
 	}
 	// ImportScansColumns holds the columns for the "import_scans" table.
 	ImportScansColumns = []*schema.Column{
@@ -1007,8 +1035,10 @@ var (
 		{Name: "id", Type: field.TypeUint32, Increment: true},
 		{Name: "create_time", Type: field.TypeTime},
 		{Name: "update_time", Type: field.TypeTime},
-		{Name: "type", Type: field.TypeEnum, Enums: []string{"grabbed", "download_completed", "download_failed", "download_cancelled", "grab_widened", "imported", "import_failed", "import_held_for_review", "drift_detected", "drift_confirmed", "drift_reverted", "drift_recovered", "searched", "added", "file_renamed", "file_removed", "reidentified", "metadata_refreshed", "monitoring_changed", "request_approved", "transcode_completed", "transcode_failed", "transcode_rejected"}},
+		{Name: "type", Type: field.TypeEnum, Enums: []string{"grabbed", "download_completed", "download_failed", "download_cancelled", "grab_widened", "download_replaced", "imported", "import_failed", "import_held_for_review", "drift_detected", "drift_confirmed", "drift_reverted", "drift_recovered", "searched", "added", "file_renamed", "file_removed", "reidentified", "metadata_refreshed", "monitoring_changed", "request_approved", "transcode_completed", "transcode_failed", "transcode_rejected"}},
 		{Name: "payload", Type: field.TypeJSON, Nullable: true},
+		{Name: "series_root", Type: field.TypeUint32, Nullable: true},
+		{Name: "book_series_root", Type: field.TypeUint32, Nullable: true},
 		{Name: "album_events", Type: field.TypeUint32, Nullable: true},
 		{Name: "artist_events", Type: field.TypeUint32, Nullable: true},
 		{Name: "book_events", Type: field.TypeUint32, Nullable: true},
@@ -1025,43 +1055,43 @@ var (
 		ForeignKeys: []*schema.ForeignKey{
 			{
 				Symbol:     "media_events_albums_events",
-				Columns:    []*schema.Column{MediaEventsColumns[5]},
+				Columns:    []*schema.Column{MediaEventsColumns[7]},
 				RefColumns: []*schema.Column{AlbumsColumns[0]},
 				OnDelete:   schema.Cascade,
 			},
 			{
 				Symbol:     "media_events_artists_events",
-				Columns:    []*schema.Column{MediaEventsColumns[6]},
+				Columns:    []*schema.Column{MediaEventsColumns[8]},
 				RefColumns: []*schema.Column{ArtistsColumns[0]},
 				OnDelete:   schema.Cascade,
 			},
 			{
 				Symbol:     "media_events_books_events",
-				Columns:    []*schema.Column{MediaEventsColumns[7]},
+				Columns:    []*schema.Column{MediaEventsColumns[9]},
 				RefColumns: []*schema.Column{BooksColumns[0]},
 				OnDelete:   schema.Cascade,
 			},
 			{
 				Symbol:     "media_events_book_series_events",
-				Columns:    []*schema.Column{MediaEventsColumns[8]},
+				Columns:    []*schema.Column{MediaEventsColumns[10]},
 				RefColumns: []*schema.Column{BookSeriesColumns[0]},
 				OnDelete:   schema.Cascade,
 			},
 			{
 				Symbol:     "media_events_episodes_events",
-				Columns:    []*schema.Column{MediaEventsColumns[9]},
+				Columns:    []*schema.Column{MediaEventsColumns[11]},
 				RefColumns: []*schema.Column{EpisodesColumns[0]},
 				OnDelete:   schema.Cascade,
 			},
 			{
 				Symbol:     "media_events_movies_events",
-				Columns:    []*schema.Column{MediaEventsColumns[10]},
+				Columns:    []*schema.Column{MediaEventsColumns[12]},
 				RefColumns: []*schema.Column{MoviesColumns[0]},
 				OnDelete:   schema.Cascade,
 			},
 			{
 				Symbol:     "media_events_tv_shows_events",
-				Columns:    []*schema.Column{MediaEventsColumns[11]},
+				Columns:    []*schema.Column{MediaEventsColumns[13]},
 				RefColumns: []*schema.Column{TvShowsColumns[0]},
 				OnDelete:   schema.Cascade,
 			},
@@ -1080,37 +1110,59 @@ var (
 			{
 				Name:    "mediaevent_movie_events",
 				Unique:  false,
-				Columns: []*schema.Column{MediaEventsColumns[10]},
+				Columns: []*schema.Column{MediaEventsColumns[12]},
 			},
 			{
 				Name:    "mediaevent_episode_events",
 				Unique:  false,
-				Columns: []*schema.Column{MediaEventsColumns[9]},
+				Columns: []*schema.Column{MediaEventsColumns[11]},
 			},
 			{
 				Name:    "mediaevent_tv_show_events",
 				Unique:  false,
-				Columns: []*schema.Column{MediaEventsColumns[11]},
-			},
-			{
-				Name:    "mediaevent_artist_events",
-				Unique:  false,
-				Columns: []*schema.Column{MediaEventsColumns[6]},
-			},
-			{
-				Name:    "mediaevent_album_events",
-				Unique:  false,
-				Columns: []*schema.Column{MediaEventsColumns[5]},
+				Columns: []*schema.Column{MediaEventsColumns[13]},
 			},
 			{
 				Name:    "mediaevent_book_events",
 				Unique:  false,
-				Columns: []*schema.Column{MediaEventsColumns[7]},
+				Columns: []*schema.Column{MediaEventsColumns[9]},
 			},
 			{
 				Name:    "mediaevent_book_series_events",
 				Unique:  false,
-				Columns: []*schema.Column{MediaEventsColumns[8]},
+				Columns: []*schema.Column{MediaEventsColumns[10]},
+			},
+			{
+				Name:    "mediaevent_artist_events_create_time",
+				Unique:  false,
+				Columns: []*schema.Column{MediaEventsColumns[8], MediaEventsColumns[1]},
+				Annotation: &entsql.IndexAnnotation{
+					Where: "artist_events IS NOT NULL",
+				},
+			},
+			{
+				Name:    "mediaevent_album_events_create_time",
+				Unique:  false,
+				Columns: []*schema.Column{MediaEventsColumns[7], MediaEventsColumns[1]},
+				Annotation: &entsql.IndexAnnotation{
+					Where: "album_events IS NOT NULL",
+				},
+			},
+			{
+				Name:    "mediaevent_series_root_create_time",
+				Unique:  false,
+				Columns: []*schema.Column{MediaEventsColumns[5], MediaEventsColumns[1]},
+				Annotation: &entsql.IndexAnnotation{
+					Where: "series_root IS NOT NULL",
+				},
+			},
+			{
+				Name:    "mediaevent_book_series_root_create_time",
+				Unique:  false,
+				Columns: []*schema.Column{MediaEventsColumns[6], MediaEventsColumns[1]},
+				Annotation: &entsql.IndexAnnotation{
+					Where: "book_series_root IS NOT NULL",
+				},
 			},
 		},
 	}
@@ -1268,6 +1320,11 @@ var (
 				Unique:  false,
 				Columns: []*schema.Column{MediaFilesColumns[1]},
 			},
+			{
+				Name:    "mediafile_path",
+				Unique:  false,
+				Columns: []*schema.Column{MediaFilesColumns[3]},
+			},
 		},
 	}
 	// MetadataChangesColumns holds the columns for the "metadata_changes" table.
@@ -1393,9 +1450,9 @@ var (
 				Columns: []*schema.Column{MoviesColumns[15]},
 			},
 			{
-				Name:    "movie_status",
+				Name:    "movie_status_monitored",
 				Unique:  false,
-				Columns: []*schema.Column{MoviesColumns[8]},
+				Columns: []*schema.Column{MoviesColumns[8], MoviesColumns[9]},
 			},
 			{
 				Name:    "movie_create_time",
@@ -1453,6 +1510,11 @@ var (
 				Name:    "musiccredit_kind_track_credits",
 				Unique:  false,
 				Columns: []*schema.Column{MusicCreditsColumns[3], MusicCreditsColumns[11]},
+			},
+			{
+				Name:    "musiccredit_mbid",
+				Unique:  false,
+				Columns: []*schema.Column{MusicCreditsColumns[6]},
 			},
 		},
 	}
@@ -1722,6 +1784,29 @@ var (
 			},
 		},
 	}
+	// TitleTorrentRemovalsColumns holds the columns for the "title_torrent_removals" table.
+	TitleTorrentRemovalsColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeUint32, Increment: true},
+		{Name: "create_time", Type: field.TypeTime},
+		{Name: "update_time", Type: field.TypeTime},
+		{Name: "client", Type: field.TypeString},
+		{Name: "hash", Type: field.TypeString},
+		{Name: "stalled", Type: field.TypeBool, Default: false},
+		{Name: "by_hand", Type: field.TypeBool, Default: false},
+	}
+	// TitleTorrentRemovalsTable holds the schema information for the "title_torrent_removals" table.
+	TitleTorrentRemovalsTable = &schema.Table{
+		Name:       "title_torrent_removals",
+		Columns:    TitleTorrentRemovalsColumns,
+		PrimaryKey: []*schema.Column{TitleTorrentRemovalsColumns[0]},
+		Indexes: []*schema.Index{
+			{
+				Name:    "titletorrentremoval_client_hash",
+				Unique:  true,
+				Columns: []*schema.Column{TitleTorrentRemovalsColumns[3], TitleTorrentRemovalsColumns[4]},
+			},
+		},
+	}
 	// TorrentDataRemovalsColumns holds the columns for the "torrent_data_removals" table.
 	TorrentDataRemovalsColumns = []*schema.Column{
 		{Name: "id", Type: field.TypeUint32, Increment: true},
@@ -1774,6 +1859,7 @@ var (
 		{Name: "position", Type: field.TypeUint16},
 		{Name: "duration", Type: field.TypeUint32, Nullable: true, Default: 0},
 		{Name: "bonus", Type: field.TypeBool, Default: false},
+		{Name: "monitored", Type: field.TypeBool, Default: true},
 		{Name: "artist_credit", Type: field.TypeString, Nullable: true},
 		{Name: "tag_overrides", Type: field.TypeJSON, Nullable: true},
 		{Name: "album_tracks", Type: field.TypeUint32},
@@ -1786,7 +1872,7 @@ var (
 		ForeignKeys: []*schema.ForeignKey{
 			{
 				Symbol:     "tracks_albums_tracks",
-				Columns:    []*schema.Column{TracksColumns[13]},
+				Columns:    []*schema.Column{TracksColumns[14]},
 				RefColumns: []*schema.Column{AlbumsColumns[0]},
 				OnDelete:   schema.Cascade,
 			},
@@ -1795,7 +1881,7 @@ var (
 			{
 				Name:    "track_album_tracks",
 				Unique:  false,
-				Columns: []*schema.Column{TracksColumns[13]},
+				Columns: []*schema.Column{TracksColumns[14]},
 			},
 		},
 	}
@@ -1950,6 +2036,7 @@ var (
 		CreditsTable,
 		DownloadRecordsTable,
 		EpisodesTable,
+		FileRemovalsTable,
 		ImportScansTable,
 		ImportScanAlbumsTable,
 		ImportScanBooksTable,
@@ -1969,6 +2056,7 @@ var (
 		SeasonsTable,
 		SessionsTable,
 		TvShowsTable,
+		TitleTorrentRemovalsTable,
 		TorrentDataRemovalsTable,
 		TorrentSessionsTable,
 		TracksTable,

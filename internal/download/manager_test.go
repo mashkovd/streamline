@@ -490,6 +490,44 @@ var _ = Describe("Manager", Label("unit", "downloads"), func() {
 				})
 		})
 
+		When("a download is still in flight", func() {
+			It("measures how long it has received nothing, and saves it", func() {
+				configtest.Setup(map[string]any{
+					"download_clients": []map[string]any{{
+						"name": "embedded", "client_type": "builtin",
+						"download_dir": "/downloads", "enabled": true,
+					}},
+				})
+				client := &fakePassClient{torrent: &Torrent{
+					Hash: "abc", Status: StatusDownloading, Size: 10, Done: 5,
+				}}
+				idleMgr := New(store, client).(*download)
+				rec := &ent.DownloadRecord{
+					ID: 7, TorrentHash: "abc", DownloadClientName: "embedded",
+					ProgressBytes: 5, IdleSeconds: 3600,
+				}
+				store.EXPECT().ListDownloadingRecordsWithMovie(mock.Anything).
+					Return([]*ent.DownloadRecord{rec}, nil).Twice()
+				store.EXPECT().
+					SyncDownloadStateForRecord(mock.Anything, uint32(7), false).
+					Return(nil).Twice()
+
+				_, err := idleMgr.CheckStatus(ctx)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(idleMgr.idle.get(rec)).To(Equal(time.Hour))
+
+				store.EXPECT().
+					SetDownloadRecordIdle(
+						mock.Anything, uint32(7), int64(9), uint32(0),
+					).
+					Return(nil).Once()
+				client.torrent.Done = 9
+				_, err = idleMgr.CheckStatus(ctx)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(idleMgr.idle.get(rec)).To(BeZero())
+			})
+		})
+
 		When(
 			"a client-paused torrent belongs to a pending-selection record",
 			func() {
@@ -625,7 +663,7 @@ var _ = Describe("Manager", Label("unit", "downloads"), func() {
 			It("returns ErrUnsupportedClient", func() {
 				// Free-form TestParams bypass config's oneof validation, so an
 				// unknown type still reaches buildClient's default guard.
-				err := mgr.Test(ctx, TestParams{
+				_, err := mgr.Test(ctx, TestParams{
 					ClientType: "rtorrent",
 					Host:       "rt.local",
 				})
@@ -638,8 +676,8 @@ var _ = Describe("Manager", Label("unit", "downloads"), func() {
 		When("the entry is missing", func() {
 			It("returns ErrDownloadClientNotFound", func() {
 				configtest.Setup()
-				Expect(mgr.TestByName(ctx, "ghost")).
-					To(MatchError(ContainSubstring("not found")))
+				_, err := mgr.TestByName(ctx, "ghost")
+				Expect(err).To(MatchError(ContainSubstring("not found")))
 			})
 		})
 	})
@@ -796,7 +834,7 @@ var _ = Describe("Manager", Label("unit", "downloads"), func() {
 			store.EXPECT().
 				FindActiveDownloadRecordByID(mock.Anything, uint32(9)).
 				Return(nil, &ent.NotFoundError{}).Once()
-			err := mgr.CancelQueueItem(ctx, 9)
+			err := mgr.CancelQueueItem(ctx, 9, false)
 			Expect(ent.IsNotFound(err)).To(BeTrue())
 		})
 
@@ -820,7 +858,30 @@ var _ = Describe("Manager", Label("unit", "downloads"), func() {
 			store.EXPECT().
 				RevertOrphanedDownloadingAlbumsAndBooks(mock.Anything).
 				Return(0, nil).Once()
-			Expect(mgr.CancelQueueItem(ctx, 3)).To(Succeed())
+			Expect(mgr.CancelQueueItem(ctx, 3, false)).To(Succeed())
+		})
+
+		It("keeps the record as a rejected release with blocklist", func() {
+			rec := &ent.DownloadRecord{
+				ID: 3, Status: downloadrecord.StatusDownloading,
+			}
+			rec.Edges.Movie = &ent.Movie{ID: 5}
+			store.EXPECT().
+				FindActiveDownloadRecordByID(mock.Anything, uint32(3)).
+				Return(rec, nil).Once()
+			store.EXPECT().
+				RejectCancelledRecord(
+					mock.MatchedBy(events.DownloadStatusSuppressed),
+					uint32(3), cancelledByHandReason,
+				).
+				Return(nil).Once()
+			store.EXPECT().
+				RevertOrphanedDownloadingEpisodes(mock.Anything).
+				Return(0, nil).Once()
+			store.EXPECT().
+				RevertOrphanedDownloadingAlbumsAndBooks(mock.Anything).
+				Return(0, nil).Once()
+			Expect(mgr.CancelQueueItem(ctx, 3, true)).To(Succeed())
 		})
 
 		It("reverts an album's or episode's media in the same call", func() {
@@ -840,7 +901,7 @@ var _ = Describe("Manager", Label("unit", "downloads"), func() {
 			store.EXPECT().
 				RevertOrphanedDownloadingAlbumsAndBooks(mock.Anything).
 				Return(1, nil).Once()
-			Expect(mgr.CancelQueueItem(ctx, 6)).To(Succeed())
+			Expect(mgr.CancelQueueItem(ctx, 6, false)).To(Succeed())
 		})
 
 		It("still reports the cancel when the revert fails", func() {
@@ -857,7 +918,7 @@ var _ = Describe("Manager", Label("unit", "downloads"), func() {
 			store.EXPECT().
 				RevertOrphanedDownloadingEpisodes(mock.Anything).
 				Return(0, errors.New("database is locked")).Once()
-			Expect(mgr.CancelQueueItem(ctx, 7)).To(Succeed(),
+			Expect(mgr.CancelQueueItem(ctx, 7, false)).To(Succeed(),
 				"the record is already gone; the monitor retries the revert")
 		})
 
@@ -900,7 +961,7 @@ var _ = Describe("Manager", Label("unit", "downloads"), func() {
 				Return(&ent.DownloadRecord{
 					ID: 4, Status: downloadrecord.StatusHeld,
 				}, nil).Once()
-			Expect(mgr.CancelQueueItem(ctx, 4)).To(MatchError(ErrRecordHeld))
+			Expect(mgr.CancelQueueItem(ctx, 4, false)).To(MatchError(ErrRecordHeld))
 		})
 	})
 
@@ -1207,14 +1268,18 @@ var _ = Describe("GrabEpisode selective files", Label("unit", "downloads"), func
 	// (21, 22). resolveTorrentSource has to actually fetch bytes for Flow A to
 	// engage (it gates on len(src.Bytes) > 0), which is why this fetches for
 	// real instead of stubbing TorrentSource directly.
-	twoEpisodeRelease := func(selectiveFiles bool) (indexer.SearchResult, *ent.TVShow) {
-		raw := buildTorrentBytes(metainfo.Info{
-			Name: "Show",
-			Files: []metainfo.FileInfo{
-				{Path: []string{"Show.S01E01.mkv"}, Length: aboveFloor},
-				{Path: []string{"Show.S01E02.mkv"}, Length: aboveFloor},
-			},
-		})
+	// serveRelease serves a torrent of files (each above the episode floor)
+	// the same way and returns the release naming it.
+	serveRelease := func(
+		selectiveFiles bool, title string, files ...string,
+	) indexer.SearchResult {
+		info := metainfo.Info{Name: "Show"}
+		for _, f := range files {
+			info.Files = append(info.Files, metainfo.FileInfo{
+				Path: []string{f}, Length: aboveFloor,
+			})
+		}
+		raw := buildTorrentBytes(info)
 		srv = httptest.NewServer(http.HandlerFunc(
 			func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(raw) },
 		))
@@ -1234,6 +1299,9 @@ var _ = Describe("GrabEpisode selective files", Label("unit", "downloads"), func
 				"download_dir": "/downloads", "enabled": true,
 			}},
 		})
+		return indexer.SearchResult{Title: title, Download: srv.URL + "/dl"}
+	}
+	twoEpisodeRelease := func(selectiveFiles bool) (indexer.SearchResult, *ent.TVShow) {
 		show := &ent.TVShow{
 			ID:   1,
 			Type: tvshow.TypeStandard,
@@ -1245,10 +1313,24 @@ var _ = Describe("GrabEpisode selective files", Label("unit", "downloads"), func
 				}},
 			}}},
 		}
-		result := indexer.SearchResult{
-			Title: "Show S01", Download: srv.URL + "/dl",
-		}
+		result := serveRelease(
+			selectiveFiles, "Show S01", "Show.S01E01.mkv", "Show.S01E02.mkv",
+		)
 		return result, show
+	}
+	// A special (id 90, season 0) known by its title alone.
+	specialShow := func() *ent.TVShow {
+		return &ent.TVShow{
+			ID:    1,
+			Title: "Show",
+			Type:  tvshow.TypeStandard,
+			Edges: ent.TVShowEdges{Seasons: []*ent.Season{{
+				Number: 0,
+				Edges: ent.SeasonEdges{Episodes: []*ent.Episode{
+					{ID: 90, Number: 4, Title: "The Lost Night"},
+				}},
+			}}},
+		}
 	}
 
 	BeforeEach(func() {
@@ -1276,6 +1358,72 @@ var _ = Describe("GrabEpisode selective files", Label("unit", "downloads"), func
 			Return(show, nil).Once()
 
 		_, err := mgr.GrabEpisode(ctx, result, 21, []uint32{999})
+
+		Expect(errors.Is(err, ErrNoWantedFiles)).To(BeTrue())
+		Expect(client.addTorrentCalls).To(Equal(0))
+	})
+
+	It("a special named by title: its file is kept, the rest skipped", func() {
+		result := serveRelease(true, "Show.The.Lost.Night.1080p.WEB-GRP",
+			"Show.The.Lost.Night.1080p.mkv", "Show.The.Lost.Night.Trailer.mkv")
+		store.EXPECT().
+			TVShowForEpisode(mock.Anything, uint32(90)).
+			Return(specialShow(), nil).Once()
+		store.EXPECT().CreateDownloadRecord(mock.Anything, mock.MatchedBy(
+			func(p db.CreateDownloadRecordParams) bool {
+				return p.EpisodeID == 90 &&
+					p.SelectionState == downloadrecord.SelectionStateApplied &&
+					len(p.SelectedFiles) == 1 && p.SelectedFiles[0] == 0
+			},
+		)).Return(&ent.DownloadRecord{ID: 42}, nil).Once()
+		store.EXPECT().SetDownloadRecordSelection(
+			mock.Anything, uint32(42), downloadrecord.SelectionStateApplied,
+			[]int{0}, aboveFloor,
+		).Return(nil).Once()
+
+		_, err := mgr.GrabEpisode(ctx, result, 90, []uint32{90})
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(client.addTorrentSrc.WantedFiles).To(Equal([]int{0}))
+	})
+
+	It("a special's lone unnamed video: grabbed whole, never refused", func() {
+		result := serveRelease(
+			true,
+			"Show.The.Lost.Night.1080p.WEB-GRP",
+			"feature.mkv",
+		)
+		store.EXPECT().
+			TVShowForEpisode(mock.Anything, uint32(90)).
+			Return(specialShow(), nil).Once()
+		store.EXPECT().CreateDownloadRecord(mock.Anything, mock.MatchedBy(
+			func(p db.CreateDownloadRecordParams) bool {
+				return p.EpisodeID == 90 && p.SelectionState == ""
+			},
+		)).Return(&ent.DownloadRecord{ID: 42}, nil).Once()
+
+		_, err := mgr.GrabEpisode(ctx, result, 90, []uint32{90})
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(client.addTorrentCalls).To(Equal(1))
+		Expect(client.addTorrentSrc.Selective).To(BeFalse())
+	})
+
+	It("a special's release holding another episode: ErrNoWantedFiles", func() {
+		result := serveRelease(true, "Show.The.Lost.Night.1080p.WEB-GRP",
+			"Show.S03E02.1080p.mkv")
+		show := specialShow()
+		show.Edges.Seasons = append(show.Edges.Seasons, &ent.Season{
+			Number: 3,
+			Edges: ent.SeasonEdges{Episodes: []*ent.Episode{
+				{ID: 32, Number: 2},
+			}},
+		})
+		store.EXPECT().
+			TVShowForEpisode(mock.Anything, uint32(90)).
+			Return(show, nil).Once()
+
+		_, err := mgr.GrabEpisode(ctx, result, 90, []uint32{90})
 
 		Expect(errors.Is(err, ErrNoWantedFiles)).To(BeTrue())
 		Expect(client.addTorrentCalls).To(Equal(0))

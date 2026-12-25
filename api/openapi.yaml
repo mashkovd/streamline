@@ -235,7 +235,8 @@ paths:
         naming no movie, so a torrent of it that a client still holds is not
         proposed for adoption; one still in flight is dismissed. When
         delete_files=true, also removes attached media files from disk and the
-        movie's torrents with their data.
+        movie's torrents with their data. That happens in the background, once
+        this has answered, and is retried until it succeeds.
       tags: [movies]
       parameters:
         - $ref: "#/components/parameters/DeleteMovieFiles"
@@ -739,7 +740,8 @@ paths:
         naming no episode, so a torrent of it that a client still holds is not
         proposed for adoption; one still in flight is dismissed. When
         delete_files=true, also removes attached media files from disk and the
-        series' torrents with their data.
+        series' torrents with their data. That happens in the background, once
+        this has answered, and is retried until it succeeds.
       tags: [series]
       parameters:
         - $ref: "#/components/parameters/DeleteSeriesFiles"
@@ -1160,6 +1162,16 @@ paths:
         Interactive search across enabled indexers for a single episode
         (tvsearch keyed by tvdbid + season + episode). Returns ranked results
         to choose from; POST the chosen release to .../grab to download it.
+        A special (season 0) is also searched by its title, most being
+        released under it and no number: one more query per queried title per
+        indexer for the show's name followed by the special's title, sent with
+        no provider id, and only releases naming that title and no other
+        special's are kept; one dated another year than the special aired is
+        not. No such query is sent for a title that names
+        nothing (`Episode 3`, `Pilot`, `Recap`, `Behind the Scenes`, fewer
+        than four characters). A release
+        numbered as this special and titled as another one is still listed;
+        only the automatic search leaves it out.
         Answers 502 with `code: indexers_unavailable` when no enabled indexer
         answered (504 when every one of them timed out); an indexer that fails
         while another answers costs only its own results.
@@ -1411,10 +1423,13 @@ paths:
       summary: List music artists
       description: |
         Returns a paginated list of artists in the library. Items carry their albums as tile
-         summaries (no tracks). `query` matches accent-folded over name, sort name, genre and
-         album titles; `sort=recent` is newest first, `sort=name` ascending, and `order`
-         overrides either. A `limit` outside [1, 100] answers 400. Open to every authenticated
-         user: the command palette reads it with `query` and `limit=5`.
+         summaries (no tracks). `query` matches accent-folded over name, sort name, aliases,
+         genre and album titles and aliases; `sort=recent` is newest first, `sort=name` ascending, and `order`
+         overrides either. With `query` and no `sort`, an artist named the query comes first,
+         then one whose name starts with it, then one whose name, sort name or genre holds it,
+         then one found only through an album title, newest first within each. A `limit`
+         outside [1, 100] answers 400. Open to every authenticated user: the command palette
+         reads it with `query` and `limit=5`.
       tags: [music]
       parameters:
         - $ref: "#/components/parameters/SeriesPage"
@@ -1537,7 +1552,8 @@ paths:
         Deletes the artist with its albums and tracks and removes the cached artist and album
          posters. Their download records stay in the history, naming no title; one still in
          flight is dismissed. When delete_files=true, also removes attached media files from
-         disk and the artist's torrents with their data.
+         disk and the artist's torrents with their data, in the background once this has
+         answered and retried until it succeeds.
       tags: [music]
       parameters:
         - $ref: "#/components/parameters/DeleteSeriesFiles"
@@ -1717,7 +1733,7 @@ paths:
       operationId: listMusicAlbums
       summary: Search the library's albums by title
       description: |
-        Every album row in the library whose title holds `query`, with
+        Every album row in the library whose title or an alias holds `query`, with
         accents, case and punctuation folded on both sides. A title equal to
         the query ranks first, then one starting with it, then the rest; among
         equal matches the albums holding at least one track file come first
@@ -1849,6 +1865,40 @@ paths:
           $ref: "#/components/responses/UnprocessableEntity"
         "500":
           $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: deleteMusicAlbum
+      summary: Remove an album MusicBrainz no longer has
+      description: |
+        Deletes one album with its tracks, its history and its cached cover. Only an album
+        MusicBrainz no longer has under its release group goes: one a refresh recorded as
+        `album_removed` or `album_merged`, or one whose release group now answers not found or
+        with another group. Any other answers `409 code: album_listed`, since the next refresh
+        of its artist would add it again; stop monitoring it instead. Its download records stay
+        in the history, naming no title; one still in flight is dismissed. Without
+        `delete_files` the files stay on disk, untracked. With `delete_files=true` they are
+        removed, and the album's torrents with their data, in the background once this has
+        answered and retried until it succeeds: every path is checked against the
+        music root first (`409 code: outside_root`, nothing deleted), and `409 code:
+        library_offline` while the music root is offline. Answers 429 (`code: rate_limited`)
+        when the check needs MusicBrainz and it is limiting.
+      tags: [music]
+      parameters:
+        - $ref: "#/components/parameters/DeleteSeriesFiles"
+      responses:
+        "204":
+          $ref: "#/components/responses/MusicAlbumDeleted"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/ProviderUnavailable"
 
   /music/albums/{id}/tags:
     parameters:
@@ -2253,7 +2303,7 @@ paths:
       operationId: listMusicTracks
       summary: Search the library's tracks by title
       description: |
-        Every track of every album in the library whose title holds `query`,
+        Every track of every album in the library whose title or an alias holds `query`,
         with accents, case and punctuation folded on both sides. A title equal
         to the query ranks first, then one starting with it, then the rest;
         among equal matches the tracks holding a file come first, then those
@@ -2301,11 +2351,20 @@ paths:
       - $ref: "#/components/parameters/ResourceID"
     patch:
       operationId: patchMusicTrack
-      summary: Set a track's own tags
+      summary: Set a track's own tags or its monitoring
       description: |
-        Replaces the track's `tag_overrides`, written over the album's and the library's tags for
-        the track's files (an empty object clears them), and queues the album's files unless tagging
-        is off. A key that is not a tag name answers 422.
+        `tag_overrides` replaces the track's hand-set tags, written over the album's and the
+        library's tags for the track's files (an empty object clears them), and queues the album's
+        files unless tagging is off. A key that is not a tag name answers 422.
+
+        `monitored` monitors or cuts the track and settles the album's status between `wanted`,
+        `failed` and `available` (an album in flight keeps its own). Monitoring a track of an
+        unmonitored album monitors the album with that track alone; cutting the album's last
+        monitored track unmonitors the album and leaves the track's own flag set. A cut track
+        keeps its file, but does not keep its album wanted and is left out of automatic imports
+        and upgrades.
+
+        A body with neither field answers 422.
       tags: [music]
       requestBody:
         required: true
@@ -2748,7 +2807,8 @@ paths:
         Deletes the series with its volumes and their media file rows. Their download records
          stay in the history, naming no book; one still in flight is dismissed. When
          delete_files=true, also removes attached media files from disk and the volumes'
-         torrents with their data.
+         torrents with their data, in the background once this has answered and retried
+         until it succeeds.
       tags: [books]
       parameters:
         - $ref: "#/components/parameters/DeleteSeriesFiles"
@@ -3020,7 +3080,8 @@ paths:
         Deletes the book with its editions and contributions; authors left with no contribution
          are deleted with it. Its download records stay in the history, naming no book; one
          still in flight is dismissed. When delete_files=true, also removes attached media
-         files from disk and the book's torrents with their data. A volume of a series answers 409 with `code: series_volume`: it would come back
+         files from disk and the book's torrents with their data, in the background once this
+         has answered and retried until it succeeds. A volume of a series answers 409 with `code: series_volume`: it would come back
          at the next refresh, so it is removed with its series.
       tags: [books]
       parameters:
@@ -3965,11 +4026,17 @@ paths:
     post:
       operationId: testDownloadClient
       summary: Test download client connection
-      description: Attempts to authenticate and connect to the download client.
+      description: |
+        Attempts to authenticate and connect to the download client. For
+        qBittorrent, a successful test also says when new downloads would not
+        be imported from where the client saves them (`warning`); the
+        connection itself works. To tell one folder mounted under two names
+        from two folders, it may create an empty folder in
+        `library.download_path` and remove it before answering.
       tags: [download-clients]
       responses:
         "200":
-          $ref: "#/components/responses/ConnectionTestOK"
+          $ref: "#/components/responses/DownloadClientTestOK"
         "403":
           $ref: "#/components/responses/Forbidden"
         "404":
@@ -3985,13 +4052,14 @@ paths:
       summary: Test a draft download client connection
       description: |
         Attempts to authenticate and connect to an unsaved download client.
-        Used by the create form before the row exists.
+        Used by the create form before the row exists. Answers the same
+        `warning` as the test of a saved client.
       tags: [download-clients]
       requestBody:
         $ref: "#/components/requestBodies/CreateDownloadClient"
       responses:
         "200":
-          $ref: "#/components/responses/ConnectionTestOK"
+          $ref: "#/components/responses/DownloadClientTestOK"
         "403":
           $ref: "#/components/responses/Forbidden"
         "413":
@@ -5563,6 +5631,9 @@ paths:
         Runs the job once, outside its interval. A manual run skips the job's
         own throttles: the missing searches ignore the no-match cooldown and
         the grab-failure cap, and the metadata refreshes revisit every title.
+        409 while the job runs. 409 with `code: scheduler_starting` on every
+        job while the jobs that run once are still running at startup, and
+        with `code: scheduler_stopping` once streamline is shutting down.
       tags: [schedules]
       responses:
         "200":
@@ -5598,6 +5669,22 @@ paths:
           $ref: "#/components/responses/LibraryArrivals"
         "400":
           $ref: "#/components/responses/BadRequest"
+
+  /library/summary:
+    get:
+      operationId: getLibrarySummary
+      summary: What each library holds, still wants and has on its way.
+      description: |
+        The four libraries counted by the rules of their list endpoints, each
+        in its own unit: movies, episodes, music releases, and the titles of
+        the books shelf.
+      responses:
+        "200":
+          $ref: "#/components/responses/LibrarySummary"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
 
   /library/imports:
     get:
@@ -6119,7 +6206,11 @@ paths:
         book slot left "downloading" to "wanted" (or "available" when it
         still holds its files). 409 when the download is held by import
         verification — resolve it via POST /downloads/{id}/resolve instead.
+        With `blocklist=true` the record stays in the history as a rejected
+        release, which no automatic search or feed takes for the title again.
       tags: [activity]
+      parameters:
+        - $ref: "#/components/parameters/BlocklistRelease"
       responses:
         "204":
           $ref: "#/components/responses/NoContent"
@@ -6154,6 +6245,47 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /activity/queue/{id}/replace:
+    parameters:
+      - $ref: "#/components/parameters/ResourceID"
+    post:
+      operationId: replaceQueueItem
+      summary: Replace a download with the best other release.
+      description: |
+        Searches the indexers for the title and downloads the best other
+        release the profile accepts. Only once the download client has taken
+        it is the current release blocked for the title and its torrent
+        removed with its partial files. When there is no other release, or on
+        any error, the download is as it was.
+
+        Works on a movie, an episode, a season pack, an album or a book slot
+        still downloading (`can_replace` on the queue entry), whoever picked
+        it and whether or not its torrent carries streamline's mark in its
+        client. Takes as long as the indexers do.
+
+        422 with `code: no_other_release` when nothing else was found, and
+        `code: grab_rejected` when the client refuses any (no space, full).
+        409 with a `code`: `not_replaceable` (no longer downloading, or not of
+        those kinds), `replace_busy` (being replaced already) or
+        `still_downloading` (it has finished downloading). 502 with `code: indexers_unavailable` when no enabled
+        indexer answered, 504 when every one timed out. Admin only.
+      tags: [activity]
+      responses:
+        "200":
+          $ref: "#/components/responses/ReplacedDownload"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/IndexersUnavailable"
+        "504":
+          $ref: "#/components/responses/IndexersTimedOut"
+
   /activity/queue/{id}/resume:
     parameters:
       - $ref: "#/components/parameters/ResourceID"
@@ -6183,8 +6315,12 @@ paths:
       operationId: resolveHeldDownload
       summary: Release a download held by import verification.
       description: |
-        Imports the held files as-is, or deletes them from the client and
-        either re-searches (regrab) or stops (delete). `import` may carry
+        Imports the held files as-is, checks them again (reverify), or deletes
+        them from the client and either re-searches (regrab) or stops (delete).
+        `reverify` sends the record back to the importer with its reasons
+        cleared and verification on, so the files are imported when they pass
+        today's checks and held again with fresh reasons when they do not;
+        nothing is deleted or rejected. `import` may carry
         `track_assignments`, read from `GET /downloads/{id}/track-plan`; the
         import then files exactly those files on those tracks. On a discography
         pack it may carry `folder_assignments`, read from
@@ -6193,12 +6329,26 @@ paths:
         `code: assignment_rejected`. Both deleting actions
         mark the release rejected: the missing searches and the RSS feeds skip
         it for that title from then on (matched by info hash, else by title),
-        until the record is retried or removed from the history. Manual search
+        until it is taken off the blocklist (DELETE /activity/blocklist/{id})
+        or the record is removed from the history. Manual search
         and grab are unaffected. 400 when the action is missing or
-        unrecognised, 409 when the record exists but is not held, and 409 on
-        `import` for a record held only for its payload's location (check
-        `location`): there are no files to import, and the download monitor
-        releases it on its own once they are found.
+        unrecognised, or when `reverify` carries assignments; 409 when the
+        record exists but is not held, and 409 on `import` or `reverify` for a
+        record held only for its payload's location (check `location`): there
+        are no files to check, and the download monitor releases it on its own
+        once they are found. `reverify` is also a 409 when the files are no
+        longer at the record's save path (a file a `tier` or `bitrate` reason
+        names included), and when a check it failed needs
+        ffprobe (`corrupt`, `resolution`, `duration`, `codec`, `tier`,
+        `bitrate`) while ffprobe is off or missing, since each would pass
+        unchecked, and when ffprobe cannot read a file a `tier` or `bitrate`
+        reason names, since both checks pass such a file. A save path that is
+        there but holds no media is not refused: the re-run fails the record.
+        Every boot of a new build re-verifies the holds an earlier build made
+        in the same way, in the background, leaving `location` and
+        `always_ask` holds, a replacing grab whose title holds a file now, and
+        a movie or single-episode grab that replaces nothing while its movie
+        or episode holds a file, which could only fail.
       tags: [activity]
       requestBody:
         required: true
@@ -6304,6 +6454,69 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /activity/history/{id}/block:
+    parameters:
+      - $ref: "#/components/parameters/ResourceID"
+    post:
+      operationId: blockHistoryRelease
+      summary: Block the release of a finished download for its title.
+      description: |
+        No automatic search or feed takes the release for that title again;
+        manual search still lists it (`blocked_at`) and a manual grab still
+        takes it. Neither the record's status nor any file changes. 409 when
+        the release is already blocked, or when the record names no release or
+        no title: an upload, or a download whose title was deleted.
+      tags: [activity]
+      responses:
+        "204":
+          $ref: "#/components/responses/NoContent"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /activity/blocklist:
+    get:
+      operationId: listBlockedReleases
+      summary: Releases blocked for their title, newest first.
+      description: |
+        Every release the automatic searches and feeds skip for the title it
+        was grabbed for: rejected with its download, or blocked by hand. Each
+        entry is its history record, with `blocked_at` and `blocked_reason`.
+      tags: [activity]
+      parameters:
+        - $ref: "#/components/parameters/RequestPage"
+        - $ref: "#/components/parameters/RequestLimit"
+      responses:
+        "200":
+          $ref: "#/components/responses/BlockedReleaseList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /activity/blocklist/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ResourceID"
+    delete:
+      operationId: unblockRelease
+      summary: Take a release off the blocklist.
+      description: |
+        The automatic searches and feeds may take it again for its title. The
+        history record stays. 404 when no such release is blocked.
+      tags: [activity]
+      responses:
+        "204":
+          $ref: "#/components/responses/NoContent"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   /activity/history/{id}/retry:
     parameters:
       - $ref: "#/components/parameters/ResourceID"
@@ -6314,7 +6527,10 @@ paths:
         Clears the attempt counter and puts the record back in front of the
         importer, along with the media it owns: a terminal failure flips the
         movie to failed and the linked episode to wanted, and both come back
-        to importing. 409 when the record exists but is not failed.
+        to importing. 409 when the record exists but is not failed, or when it
+        has no files to import: a rejected release, whose torrent was removed
+        with its files, or a download that never finished (`retryable` on the
+        history entry).
 
         The re-run reads the record's stored save_path, so a retry that does
         not follow a fix for whatever made it fail just spends the attempts
@@ -6339,7 +6555,8 @@ paths:
       description: |
         A record whose torrent an enabled download client still lists is
         kept: without it, the next adoption pass would file that torrent as
-        a proposal. Nothing is deleted when a client cannot be listed (503).
+        a proposal. So is one whose release is blocked: it is the blocklist
+        entry. Nothing is deleted when a client cannot be listed (503).
       tags: [activity]
       responses:
         "200":
@@ -6567,12 +6784,28 @@ paths:
       - $ref: "#/components/parameters/ResourceID"
     post:
       operationId: followMetadataChange
+      parameters:
+        - name: delete_files
+          in: query
+          required: false
+          description: |
+            With a `tracks_unlisted` change, also remove the tracks' files
+            from disk (without it they stay there, untracked). The album's
+            status is left as it is. Every path is checked against the music
+            root first: `409 code: outside_root` when one lies outside it,
+            nothing deleted; `409 code: library_offline` while the music root
+            is offline. Any other kind answers `422 code:
+            delete_files_unsupported`.
+          schema:
+            type: boolean
+            default: false
       summary: Apply the provider's change (admin)
       description: |
         Applies the change as the provider has it now and forgets it. An album
         moves to the edition MusicBrainz prefers, or the one its edition was
         merged into; tracks or episodes no longer listed are removed, their
-        files left on disk, untracked; a merged album or artist moves to what
+        files left on disk, untracked (a track's files go too with
+        `delete_files`); a merged album or artist moves to what
         it was merged into, joining it when the library already holds it; a
         book format whose edition Hardcover removed gets the edition Hardcover
         offers now, its file kept.
@@ -6595,6 +6828,8 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
         "429":
           $ref: "#/components/responses/RateLimited"
         "500":
@@ -6733,8 +6968,9 @@ paths:
         409 while an earlier scan is still walking the library, while
         transcoding.enabled is false, and — carrying code
         worker_unavailable — when the worker could not claim the rows a
-        scan would queue anyway: ffmpeg disabled, or its binary not found
-        in this process.
+        scan would queue anyway: ffmpeg disabled, or either the ffmpeg or
+        the ffprobe binary not found in this process — every job probes its
+        source and output with ffprobe, so ffmpeg alone is not enough.
       tags: [transcoding, admin]
       security:
         - BearerAuth: []
@@ -7199,7 +7435,7 @@ components:
       name: query
       in: query
       required: false
-      description: Accent-folded match over artist name, sort name, genre and album titles.
+      description: Accent-folded match over artist name, sort name, aliases, genre and album titles and aliases.
       schema:
         type: string
     MusicArtistSortParam:
@@ -7383,10 +7619,11 @@ components:
       in: query
       required: false
       description: >-
-        Keep the download record behind the torrent as a rejected release, so
-        no automatic search or feed takes that release for the title again. The
-        title goes back to wanted either way. Nothing to do for a torrent no
-        record tracks, or one already importing.
+        Keep the download record as a rejected release, so no automatic search
+        or feed takes that release for the title again. The title goes back to
+        wanted (or available, when it holds its files) either way. On
+        DELETE /torrents/{hash}, nothing to do for a torrent no record tracks,
+        or one already importing.
       schema:
         type: boolean
         default: false
@@ -8647,6 +8884,9 @@ components:
     MusicArtistDeleted:
       description: Artist deleted.
 
+    MusicAlbumDeleted:
+      description: Album deleted.
+
     MusicAlbumDetail:
       description: An album with its tracks.
       content:
@@ -8867,6 +9107,26 @@ components:
     FileDeleted:
       description: Media file deleted.
 
+    ReplacedDownload:
+      description: The download that took over.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [id, title]
+            properties:
+              id: { type: integer, x-go-type: uint32 }
+              title:
+                type: string
+                description: The new release's name.
+
+    BlockedReleaseList:
+      description: Blocked releases.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/BlockedReleaseList"
+
     PendingList:
       description: Pending adoption proposals.
       content:
@@ -9058,6 +9318,13 @@ components:
 
     ConnectionTestOK:
       description: Connection successful.
+
+    DownloadClientTestOK:
+      description: Connection successful, with a warning when there is one.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/DownloadClientTestResult"
 
     MediaServerTestOK:
       description: Connection successful.
@@ -9298,6 +9565,13 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/LibraryArrivals"
+
+    LibrarySummary:
+      description: The figures of the four libraries.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/LibrarySummary"
 
     SystemInfo:
       description: Read-only environment summary.
@@ -10547,6 +10821,122 @@ components:
           description: Episodes imported across every season the batch touched.
           x-go-type: uint32
 
+    LibrarySummary:
+      type: object
+      required: [movies, series, music, books]
+      properties:
+        movies:
+          $ref: "#/components/schemas/MovieSummary"
+        series:
+          $ref: "#/components/schemas/SeriesSummary"
+        music:
+          $ref: "#/components/schemas/MusicSummary"
+        books:
+          $ref: "#/components/schemas/BookSummary"
+
+    MovieSummary:
+      type: object
+      description: Counted in movies.
+      required: [total, available, downloading, wanted]
+      properties:
+        total:
+          type: integer
+          x-go-type: uint32
+        available:
+          type: integer
+          x-go-type: uint32
+        downloading:
+          type: integer
+          description: Movies downloading or importing.
+          x-go-type: uint32
+        wanted:
+          type: integer
+          description: Wanted and monitored; an unmonitored one is never searched.
+          x-go-type: uint32
+
+    SeriesSummary:
+      type: object
+      description: |
+        Counted in episodes, the sums of the series list's rollups. Specials
+        count in `downloading` only.
+      required: [shows, total, available, downloading, wanted]
+      properties:
+        shows:
+          type: integer
+          x-go-type: uint32
+        total:
+          type: integer
+          description: Episodes monitored in a monitored show, or on disk.
+          x-go-type: uint32
+        available:
+          type: integer
+          description: Episodes holding a file.
+          x-go-type: uint32
+        downloading:
+          type: integer
+          description: |
+            Episodes downloading or importing, specials and unmonitored ones
+            included.
+          x-go-type: uint32
+        wanted:
+          type: integer
+          description: |
+            Monitored, aired episodes without a file, in monitored shows. One
+            in flight still counts; one with no air date does not.
+          x-go-type: uint32
+
+    MusicSummary:
+      type: object
+      description: |
+        Counted in releases that are out and either monitored or on disk. A
+        release several library artists share counts once.
+      required: [artists, total, available, downloading, wanted]
+      properties:
+        artists:
+          type: integer
+          x-go-type: uint32
+        total:
+          type: integer
+          x-go-type: uint32
+        available:
+          type: integer
+          x-go-type: uint32
+        downloading:
+          type: integer
+          description: Releases downloading or paused.
+          x-go-type: uint32
+        wanted:
+          type: integer
+          description: Monitored releases the missing search looks for.
+          x-go-type: uint32
+
+    BookSummary:
+      type: object
+      description: |
+        Counted in shelf titles, where a series is one title. `total` is
+        `books` plus `series`.
+      required: [books, series, total, available, downloading, wanted]
+      properties:
+        books:
+          type: integer
+          description: Standalone books.
+          x-go-type: uint32
+        series:
+          type: integer
+          x-go-type: uint32
+        total:
+          type: integer
+          x-go-type: uint32
+        available:
+          type: integer
+          x-go-type: uint32
+        downloading:
+          type: integer
+          x-go-type: uint32
+        wanted:
+          type: integer
+          x-go-type: uint32
+
     LibraryArrivals:
       type: object
       required: [items]
@@ -10653,7 +11043,7 @@ components:
         stored: an episode with no file whose air date is still ahead or is
         not yet known (a provider announces a future season as dateless "TBA"
         placeholders).
-      enum: [wanted, downloading, importing, paused, available, unaired, skipped]
+      enum: [wanted, downloading, importing, paused, available, unaired]
 
     Episode:
       type: object
@@ -10998,7 +11388,18 @@ components:
     MusicAlbumSummary:
       type: object
       required:
-        [id, artist_id, title, type, status, monitored, track_count, tracks_have, tracks_pending]
+        [
+          id,
+          artist_id,
+          title,
+          type,
+          status,
+          monitored,
+          track_count,
+          tracks_have,
+          tracks_missing,
+          tracks_pending,
+        ]
       properties:
         id:
           type: integer
@@ -11029,6 +11430,14 @@ components:
           type: integer
           x-go-type: uint32
           description: Tracks with at least one media file.
+        tracks_missing:
+          type: integer
+          x-go-type: uint32
+          description: |
+            Tracks without a media file that an import would fill: every
+            one of an unmonitored album, the monitored ones of a monitored
+            album. A cut track of a monitored album is never missing, so a
+            monitored album is complete at 0.
         progress:
           type: number
           minimum: 0
@@ -11101,7 +11510,7 @@ components:
 
     MusicTrack:
       type: object
-      required: [id, disc, number, title, duration, has_file]
+      required: [id, disc, number, title, duration, has_file, monitored]
       properties:
         missing_from_disk:
           type: boolean
@@ -11148,6 +11557,9 @@ components:
           description: Set only when MusicBrainz says so; never guessed.
         has_file:
           type: boolean
+        monitored:
+          type: boolean
+          description: The album is monitored and the track is not cut from it.
 
     MusicArtistCounts:
       type: object
@@ -11742,10 +12154,11 @@ components:
 
     PatchMusicTrackRequest:
       type: object
-      required: [tag_overrides]
       properties:
         tag_overrides:
           $ref: "#/components/schemas/TagOverrides"
+        monitored:
+          type: boolean
 
     TagOverrides:
       type: object
@@ -12841,7 +13254,10 @@ components:
         preset:
           type: string
           enum: [all, future, missing, existing, pilot, none]
-          description: One-shot monitoring preset applied to seasons/episodes.
+          description: |
+            One-shot monitoring preset applied to seasons/episodes. It is
+            written with the series itself: the series never exists with
+            other flags, and an add that fails leaves no series behind.
 
     PatchSeriesRequest:
       type: object
@@ -13164,7 +13580,7 @@ components:
 
     ReleaseTrack:
       type: object
-      required: [id, disc, number, title, has_file, in_release]
+      required: [id, disc, number, title, has_file, in_release, monitored]
       properties:
         id:
           type: integer
@@ -13184,6 +13600,12 @@ components:
         in_release:
           type: boolean
           description: A file of the release is named for this track.
+        monitored:
+          type: boolean
+          description: |
+            False only for a track cut from a monitored album, which the
+            import leaves out. Every track of an unmonitored album is
+            imported.
 
     SearchResult:
       type: object
@@ -13307,6 +13729,14 @@ components:
             download record carry one, otherwise on the release title
             (case-insensitive). Adoption proposals do not count. Absent when
             it was never grabbed. Ignored on grab request bodies.
+        blocked_at:
+          type: string
+          format: date-time
+          description: >-
+            When this release was blocked for the queried item, matched like
+            previously_grabbed_at. The automatic searches skip it; a manual
+            grab still takes it. Absent when it is not blocked. Ignored on
+            grab request bodies.
 
     PlayOnLinkList:
       type: object
@@ -13987,6 +14417,44 @@ components:
             On an update, absent keeps the stored proxy and an empty string
             clears it.
 
+    DownloadClientTestResult:
+      type: object
+      properties:
+        warning:
+          $ref: "#/components/schemas/DownloadClientSaveWarning"
+
+    DownloadClientSaveWarning:
+      type: object
+      description: >-
+        New downloads will not be imported from where the client saves them.
+      required: [code, client_path, mapped_path, download_path]
+      properties:
+        code:
+          type: string
+          enum:
+            - manual_management
+            - category_no_path
+            - folder_unreachable
+            - outside_allowed_roots
+          description: >-
+            `manual_management`: the client is in Manual torrent management and
+            ignores the `streamline` category's save path. `category_no_path`:
+            that category has no save path. `folder_unreachable`: Streamline
+            cannot open the category's folder. `outside_allowed_roots`:
+            Streamline can open the folder, but `library.allowed_download_roots`
+            does not cover it.
+        client_path:
+          type: string
+          description: The folder as the client names it.
+        mapped_path:
+          type: string
+          description: >-
+            `client_path` through `download.path_mappings`; the same path when
+            no mapping applies.
+        download_path:
+          type: string
+          description: "`library.download_path`, where Streamline looks."
+
     DownloadClient:
       type: object
       required: [name, client_type, host, port, auth_method, enabled, api_key_set, password_set]
@@ -14201,7 +14669,12 @@ components:
             `checking` means the engine is hashing data already on disk, which
             it does for every unfinished file after a restart; nothing is
             requested from peers meanwhile and `download_speed` is 0.
-          enum: [downloading, seeding, completed, paused, fetching, stalled, checking]
+            `restoring` is a torrent listed while the engine re-adds its
+            torrents after a start (see `TorrentList.restoring`): the row comes
+            from what was stored about it, so `size`, `ratio`, the speeds and
+            the peer counts are 0 and `progress` is 1 or 0. Only the list
+            reports it.
+          enum: [downloading, seeding, completed, paused, fetching, stalled, checking, restoring]
         progress:
           type: number
           format: double
@@ -14378,9 +14851,28 @@ components:
             start; an entry goes once its files are gone.
           items:
             $ref: "#/components/schemas/TorrentPendingRemoval"
+        restoring:
+          $ref: "#/components/schemas/TorrentRestoreProgress"
         refreshed_at:
           type: string
           format: date-time
+
+    TorrentRestoreProgress:
+      type: object
+      description: |
+        Present while the engine re-adds its torrents after a start, absent
+        once it holds them all. Meanwhile every item has the status
+        `restoring`, and any request about one torrent (details, pause,
+        resume, removal, file priorities) and an add wait for the restore to
+        end before they answer.
+      required: [done, total]
+      properties:
+        done:
+          type: integer
+          description: Torrents re-added so far, or skipped as unrestorable.
+        total:
+          type: integer
+          description: Torrents the engine had stored when it started.
 
     TorrentPendingRemoval:
       type: object
@@ -15065,7 +15557,7 @@ components:
     DownloadConfigView:
       type: object
       required:
-        [selective_files, selection_grace, space_check, space_reserve_gb, path_mappings]
+        [selective_files, selection_grace, space_check, space_reserve_gb, stall_timeout, path_mappings]
       properties:
         selective_files:
           type: boolean
@@ -15089,6 +15581,12 @@ components:
           minimum: 0
           maximum: 255
           description: Gigabytes the space check keeps free on the download disk.
+        stall_timeout:
+          type: string
+          description: >-
+            How long a download an automatic search picked can receive nothing
+            before its release is blocked and the next best one takes its place:
+            a Go duration string of at least `1h`, or `off`.
         path_mappings:
           type: array
           items:
@@ -15113,6 +15611,8 @@ components:
           type: integer
           minimum: 0
           maximum: 255
+        stall_timeout:
+          type: string
         path_mappings:
           type: array
           items:
@@ -15329,11 +15829,13 @@ components:
       type: object
       description: |
         The editions an album follows when nobody picked one
-        (`library.music_editions`): the earliest official release of the first
+        (`library.music_editions`): a sung release before one without its
+        vocals (instrumentals, karaoke) and the censorship `lyrics` asks for
+        before the other, then the earliest official release of the first
         format listed, then of the first country listed, then the earliest of
         all. Empty lists leave the pick to the release dates. The view always
-        carries both lists; when patched, a list provided replaces the stored
-        one. A change re-fetches, in the background, every album that holds no
+        carries both lists and `lyrics`; when patched, a field provided
+        replaces the stored one. A change re-fetches, in the background, every album that holds no
         file and follows no edition picked by hand; an album holding files
         keeps the edition it follows.
       properties:
@@ -15354,6 +15856,19 @@ components:
           description: |
             MusicBrainz release countries, preferred first: ISO 3166-1 codes,
             `XW` for worldwide, `XE` for Europe.
+        lyrics:
+          $ref: "#/components/schemas/MusicEditionLyrics"
+
+    MusicEditionLyrics:
+      type: string
+      enum: [uncensored, censored, any]
+      description: |
+        Which of a censored and an uncensored release the automatic pick
+        prefers, read from the release's MusicBrainz disambiguation (`clean`,
+        `edited` or `censored` marks a censored one). `uncensored`, the
+        default, ranks a censored release after every other; `censored` ranks
+        it first; `any` ranks both alike. It ranks before the formats and
+        countries.
 
     MusicEditionFormat:
       type: string
@@ -16307,6 +16822,7 @@ components:
         - interval
         - paused
         - system
+        - once
         - running
         - status
         - last_duration_ms
@@ -16316,8 +16832,15 @@ components:
           description: Job identifier (e.g. "movie-rss-sync").
         interval:
           type: string
-          description: Go duration string (e.g. "15m").
+          description: Go duration string (e.g. "15m"). "0s" for a job that runs once.
           example: 15m
+        once:
+          type: boolean
+          description: |
+            Runs once, at startup and ahead of the scheduled jobs, which start
+            when the last such job has ended; until then run answers 409 on
+            every job. No interval and no next run. PATCH, pause and resume
+            are rejected; run starts it again.
         paused:
           type: boolean
         system:
@@ -17180,6 +17703,7 @@ components:
           download_failed,
           download_cancelled,
           grab_widened,
+          download_replaced,
           imported,
           import_failed,
           import_held_for_review,
@@ -17356,12 +17880,22 @@ components:
       type: object
       required: [show_title, season, episode]
       description: |
-        Show + S/E context for a TV download record (queue/history rows render
-        "<show> · SxxExx" from it). Absent on movie records.
+        Show + S/E context for a TV download record (queue/history rows are
+        titled from it). Absent on movie records. `season` and `episode` are
+        those of the one episode the record is filed under; `scope` says what
+        the record covers.
       properties:
         show_title: { type: string }
         season: { type: integer, x-go-type: uint16 }
         episode: { type: integer, x-go-type: uint16 }
+        scope:
+          type: string
+          enum: [episode, season, series]
+          description: |
+            What the download is: one episode, a season pack or a whole-series
+            pack. Absent on a record written before the field existed, which
+            a client titles from the release name: an `SxxExx` token reads as
+            the episode, anything else as the season.
         series_id:
           type: integer
           x-go-type: uint32
@@ -17377,7 +17911,9 @@ components:
           description: |
             "held" means the download finished but failed import verification
             and is waiting on a decision (POST /downloads/{id}/resolve).
-            "stalled" means the client reports the download is not moving.
+            "stalled" means the download is not moving: its client says so,
+            or it has received nothing for ten minutes while its client was
+            trying.
           enum: [downloading, stalled, importing, paused, error, held]
         title: { type: string }
         quality: { type: string }
@@ -17408,6 +17944,53 @@ components:
         progress: { type: number, format: double }
         download_speed: { type: integer, format: int64 }
         eta: { type: integer, format: int64 }
+        idle_seconds:
+          type: integer
+          format: int64
+          description: |
+            How long the download has received nothing, the time its client was
+            not trying (paused, queued, checking, unreachable) left out.
+            Measured about every 30 seconds; absent at zero.
+        can_replace:
+          type: boolean
+          description: |
+            Another release can take over from it
+            (POST /activity/queue/{id}/replace).
+        next_step:
+          type: string
+          description: |
+            What will become of a stalled download on its own. replace:
+            another release takes over at next_step_at, if one is found.
+            refuse: the title already has its file, so the release is blocked
+            and removed at next_step_at with nothing in its place.
+            search_again: no other release was found, the next search is at
+            next_step_at. stays: no automatic search picked it, so it is left
+            alone. unmarked: the torrent lost streamline's label in its
+            client, so it is left alone. old_client: the client is too old to
+            keep that label (Transmission before 4.0), so nothing is replaced
+            there. other_download: another download of the title is in
+            progress, so it stays until that one ends. client_hold: the last
+            automatic replacement (next_step_release) has received nothing
+            either, so nothing is replaced until the client receives something.
+            limit: it already follows three stalled downloads in a row.
+            Absent when nothing is planned: `download.stall_timeout` is off,
+            or the download is of a kind that is never replaced.
+          enum:
+            - replace
+            - refuse
+            - search_again
+            - stays
+            - unmarked
+            - old_client
+            - other_download
+            - client_hold
+            - limit
+        next_step_at: { type: string, format: date-time }
+        next_step_release:
+          type: string
+          description: |
+            Present on client_hold: the release of the replacement that has
+            received nothing.
         failure_reason: { type: string }
         hold_reasons:
           type: array
@@ -17467,12 +18050,14 @@ components:
       required: [action]
       description: |
         How to release a held download. "import" imports it as-is (skipping
-        verification on the re-run), "regrab" deletes it and re-searches,
-        "delete" deletes it and leaves the media alone.
+        verification on the re-run), "reverify" runs verification again (the
+        files import if they now pass, else the record is held again),
+        "regrab" deletes it and re-searches, "delete" deletes it and leaves the
+        media alone.
       properties:
         action:
           type: string
-          enum: [import, regrab, delete]
+          enum: [import, reverify, regrab, delete]
         track_assignments:
           type: array
           description: With `import` on a held album, the whole plan. A file left out is not imported.
@@ -17639,12 +18224,41 @@ components:
 
     HistoryEntry:
       type: object
-      required: [id, status, title, size, created_at, updated_at, movie]
+      required: [id, status, title, size, created_at, updated_at, movie, retryable]
       properties:
         id: { type: integer, x-go-type: uint32 }
         status:
           type: string
           enum: [completed, failed]
+        retryable:
+          type: boolean
+          description: |
+            Whether POST /activity/history/{id}/retry would run: the import
+            failed and its files are still there to read.
+        blocked_at:
+          type: string
+          format: date-time
+          description: |
+            When the release was blocked for its title, so that no automatic
+            search or feed takes it again. Absent when it is not blocked.
+        blocked_reason:
+          type: string
+          description: |
+            held: rejected from the held-download dialog. by_hand: blocked
+            from the queue, the history or the torrents page. unusable:
+            Streamline cannot import what it holds, a disc image with a CUE
+            sheet. stalled: its download received nothing for idle_seconds.
+            Present with blocked_at.
+          enum: [held, by_hand, unusable, stalled]
+        replaced_by:
+          type: string
+          description: The release that took over from this one when it stalled.
+        idle_seconds:
+          type: integer
+          format: int64
+          description: |
+            How long the download had received nothing when it was given up.
+            Present only on a release blocked as stalled.
         title: { type: string }
         quality: { type: string }
         release_group: { type: string }
@@ -17689,6 +18303,17 @@ components:
             offset to derive it from, and a page that fills its limit is
             indistinguishable from a library that holds exactly that many.
           type: integer
+
+    BlockedReleaseList:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/HistoryEntry" }
+        total:
+          type: integer
+          x-go-type: uint32
 
     ClearCompletedResult:
       type: object

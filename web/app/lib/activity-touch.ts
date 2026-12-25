@@ -24,9 +24,10 @@ const joinDot = (parts: (string | undefined | null)[]) =>
 const pct = (v: number | undefined | null) =>
 	`${Math.round(Math.min(1, Math.max(0, v ?? 0)) * 100)}%`;
 
-// Episode records carry no movie; a season pack names no specific episode, so
-// its linked episode is just the season's first — label it as the season rather
-// than a misleading SxxE01.
+// An episode record carries no movie. Its scope says what to name: the
+// episode, the season, or the whole series, whose pack is filed under one
+// episode like any other. A record without a scope is read from its release
+// name: an SxxExx token is an episode, anything else the season.
 export function entryHeading(item: QueueEntry | HistoryEntry): string {
 	// A single-track upload names its track; entryRelease puts the album under it.
 	if (item.album) return joinDot([item.album.artist_name, item.track?.title ?? item.album.title]);
@@ -45,7 +46,9 @@ export function entryHeading(item: QueueEntry | HistoryEntry): string {
 	// A movie record names its movie. Anything else the API does not describe
 	// still has its release name, which beats a blank heading.
 	if (!ep) return item.movie.title || item.title;
-	if (episodeTokenRe.test(item.title)) {
+	const scope = ep.scope ?? (episodeTokenRe.test(item.title) ? "episode" : "season");
+	if (scope === "series") return `${ep.show_title} · ${i18n.series_whole_series()}`;
+	if (scope === "episode") {
 		return `${ep.show_title} · S${pad2(ep.season)}E${pad2(ep.episode)}`;
 	}
 	const season = ep.season === 0 ? i18n.series_specials() : i18n.season_number({ number: pad2(ep.season) });
@@ -103,6 +106,42 @@ export function torrentHref(t: Torrent): string | undefined {
 	}
 }
 
+// Only a finished download that names a release and a title can be blocked.
+export function canBlockRelease(
+	view: "queue" | "history",
+	item: QueueEntry | HistoryEntry,
+): boolean {
+	return (
+		view === "history" &&
+		!(item as HistoryEntry).blocked_at &&
+		!item.uploaded &&
+		entryHref(item) !== undefined
+	);
+}
+
+// Why a release was given up for receiving nothing, in the page's language: the
+// record's own reason is the server's English.
+export const stalledReason = (item: HistoryEntry): string =>
+	i18n.activity_no_data_for({ time: formatIdle(item.idle_seconds ?? 0) });
+
+export const failureText = (item: QueueEntry | HistoryEntry): string =>
+	"blocked_reason" in item && item.blocked_reason === "stalled"
+		? stalledReason(item)
+		: (item.failure_reason ?? "");
+
+export function blockedReason(item: HistoryEntry): string {
+	switch (item.blocked_reason) {
+		case "held":
+			return i18n.blocked_reason_held();
+		case "unusable":
+			return i18n.blocked_reason_unusable();
+		case "stalled":
+			return stalledReason(item);
+		default:
+			return i18n.blocked_reason_by_hand();
+	}
+}
+
 export type RingGlyph =
 	| "check"
 	| "cross"
@@ -125,6 +164,7 @@ export function ringReading(status: StatusKind): RingReading {
 		case "importing":
 			return { mode: "spin", glyph: "down" };
 		case "fetching":
+		case "restoring":
 			return { mode: "spin", glyph: "dots" };
 		case "paused":
 			return { mode: "arc", glyph: "pause" };
@@ -171,6 +211,28 @@ export function holdFileCount(reasons: HoldReason[] | undefined): number {
 	return files.size;
 }
 
+// How long something has been still, in as few units as say it: "12 min",
+// "2 h 05", "11 h". The spaces do not break, or a number ends a line without
+// its unit.
+export function formatIdle(seconds: number): string {
+	const min = Math.max(1, Math.floor(seconds / 60));
+	const h = Math.floor(min / 60);
+	const say = () => {
+		if (h === 0) return `${min} min`;
+		if (h >= 6 || min % 60 === 0) return `${h} h`;
+		return `${h} h ${String(min % 60).padStart(2, "0")}`;
+	};
+	return say().replaceAll(" ", "\u00a0");
+}
+
+// The builtin engine calls a torrent stalled the moment it has no peer, so the
+// time is left out until there is a minute of it.
+export function stalledLabel(item: QueueEntry): string {
+	return (item.idle_seconds ?? 0) >= 60
+		? i18n.queue_stalled_for({ time: formatIdle(item.idle_seconds ?? 0) })
+		: i18n.lc_stalled();
+}
+
 export function queueMeta(item: QueueEntry): MetaLine {
 	if (item.status === "error") {
 		return {
@@ -208,7 +270,7 @@ export function queueMeta(item: QueueEntry): MetaLine {
 	return {
 		color: item.status === "stalled" ? "var(--status-stalled)" : undefined,
 		text: joinDot([
-			item.status === "stalled" ? i18n.lc_stalled() : formatSpeed(item.download_speed),
+			item.status === "stalled" ? stalledLabel(item) : formatSpeed(item.download_speed),
 			eta ? i18n.queue_time_left({ eta }) : "",
 			total > 0
 				? i18n.queue_of_total({
@@ -225,11 +287,53 @@ export function queueMeta(item: QueueEntry): MetaLine {
 	};
 }
 
+function stalledOutcome(item: HistoryEntry): string {
+	if (item.blocked_reason !== "stalled") return "";
+	const time = formatIdle(item.idle_seconds ?? 0);
+	return item.replaced_by
+		? i18n.activity_no_data_replaced({ time })
+		: i18n.activity_no_data_refused({ time });
+}
+
+// What will become of a stalled download on its own; empty when nothing is
+// planned for it.
+export function nextStep(item: QueueEntry, now = Date.now()): string {
+	const left = item.next_step_at ? (Date.parse(item.next_step_at) - now) / 1000 : 0;
+	// The job runs every minute, so the last one is not worth counting down.
+	const soon = left < 60;
+	const time = formatIdle(left);
+	switch (item.next_step) {
+		case "replace":
+			return soon ? i18n.queue_next_replace_soon() : i18n.queue_next_replace({ time });
+		case "refuse":
+			return soon ? i18n.queue_next_refuse_soon() : i18n.queue_next_refuse({ time });
+		case "search_again":
+			return soon ? i18n.queue_next_search_soon() : i18n.queue_next_search({ time });
+		case "stays":
+			return i18n.queue_next_stays();
+		case "unmarked":
+			return i18n.queue_next_unmarked();
+		case "old_client":
+			return i18n.queue_next_old_client();
+		case "other_download":
+			return i18n.queue_next_other();
+		case "client_hold":
+			return i18n.queue_next_hold({ release: item.next_step_release ?? "" });
+		case "limit":
+			return i18n.queue_next_limit({ count: 3 });
+		default:
+			return "";
+	}
+}
+
+export const canReplace = (view: "queue" | "history", item: QueueEntry | HistoryEntry) =>
+	view === "queue" && item.status === "stalled" && !!(item as QueueEntry).can_replace;
+
 export function historyMeta(item: HistoryEntry): MetaLine {
 	const when = formatRelative(item.updated_at);
 	if (item.status === "failed") {
 		return {
-			text: joinDot([when, item.failure_reason || i18n.lc_failed(), item.uploaded ? i18n.activity_upload() : item.indexer]),
+			text: joinDot([when, stalledOutcome(item) || item.failure_reason || i18n.lc_failed(), item.uploaded ? i18n.activity_upload() : item.indexer]),
 			color: "var(--status-failed)",
 		};
 	}
@@ -256,6 +360,9 @@ export function torrentMeta(t: Torrent): MetaLine {
 			text: joinDot([i18n.lc_stalled(), swarm || i18n.torrent_meta_no_peers()]),
 			color: "var(--status-stalled)",
 		};
+	}
+	if (t.status === "restoring") {
+		return { text: i18n.lc_restoring(), color: "var(--status-restoring)" };
 	}
 	if (t.status === "checking") {
 		return {

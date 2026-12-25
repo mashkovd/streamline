@@ -16,12 +16,14 @@ import (
 	"github.com/datahearth/streamline/internal/artwork"
 	"github.com/datahearth/streamline/internal/auth"
 	"github.com/datahearth/streamline/internal/bittorrent"
+	"github.com/datahearth/streamline/internal/buildinfo"
 	"github.com/datahearth/streamline/internal/config"
 	"github.com/datahearth/streamline/internal/db"
 	"github.com/datahearth/streamline/internal/dbbackup"
 	"github.com/datahearth/streamline/internal/download"
 	"github.com/datahearth/streamline/internal/events"
 	"github.com/datahearth/streamline/internal/extension"
+	"github.com/datahearth/streamline/internal/failover"
 	"github.com/datahearth/streamline/internal/ffmpeg"
 	"github.com/datahearth/streamline/internal/importer"
 	"github.com/datahearth/streamline/internal/indexer"
@@ -31,6 +33,7 @@ import (
 	"github.com/datahearth/streamline/internal/library/bulkimport"
 	"github.com/datahearth/streamline/internal/library/hygiene"
 	"github.com/datahearth/streamline/internal/library/pathmigrate"
+	"github.com/datahearth/streamline/internal/library/removal"
 	"github.com/datahearth/streamline/internal/library/roothealth"
 	"github.com/datahearth/streamline/internal/mailer"
 	"github.com/datahearth/streamline/internal/media/book"
@@ -174,8 +177,13 @@ func NewFromConfig(ctx context.Context) (*App, error) {
 	}
 	dlManager := download.New(store, builtinClient)
 	dispatcher := mediaserver.NewDispatcher()
-	movieSvc := movie.NewService(store, tmdb, postersSvc, dlManager, dispatcher)
-	tvSvc := tvshow.NewService(store, tvdb, postersSvc, dlManager, dispatcher)
+	removals := removal.New(store, dlManager, dispatcher)
+	movieSvc := movie.NewService(
+		store, tmdb, postersSvc, dlManager, dispatcher, removals,
+	)
+	tvSvc := tvshow.NewService(
+		store, tvdb, postersSvc, dlManager, dispatcher, removals,
+	)
 	deezer := metadata.NewDeezer()
 	lookupArt, err := artwork.New(artwork.Deps{
 		DataDir: cfg.DataDir,
@@ -194,7 +202,7 @@ func NewFromConfig(ctx context.Context) (*App, error) {
 	prober := ffmpeg.NewCLI(cfg.FFmpeg.Path)
 	musicSvc := music.NewService(
 		store, mb, postersSvc, deezer, indexerSvc, dlManager,
-		metadata.NewWikipedia(), deezer, mb, dispatcher, prober,
+		metadata.NewWikipedia(), deezer, mb, dispatcher, prober, removals,
 	)
 	var mail mailer.Sender
 	if cfg.SMTP.Enabled() {
@@ -202,6 +210,7 @@ func NewFromConfig(ctx context.Context) (*App, error) {
 	}
 	bookSvc := book.NewService(
 		store, bookMeta, postersSvc, indexerSvc, dlManager, dispatcher, mail,
+		removals,
 	)
 	mediaServerSvc := mediaserver.New()
 	// Nothing else creates the library roots — the importer only makes per-title
@@ -274,11 +283,18 @@ func NewFromConfig(ctx context.Context) (*App, error) {
 	})
 	// The worker is always constructed — the REST surface answers off it and
 	// off the config switch, not off whether it is running — but there is
-	// nothing for it to do without the ffmpeg binary itself, which the
-	// prober's ffprobe resolving does not prove.
-	if prober.FFmpegPath() == "" {
-		slog.WarnContext(ctx, "transcoding worker idle: ffmpeg binary not found",
-			"ffmpeg.path", cfg.FFmpeg.Path,
+	// nothing for it to do unless both binaries resolve, and one resolving
+	// does not prove the other.
+	if prober.FFmpegPath() == "" || !prober.Available() {
+		slog.WarnContext(
+			ctx,
+			"transcoding worker idle: needs both ffmpeg and ffprobe",
+			"ffmpeg.path",
+			cfg.FFmpeg.Path,
+			"ffmpeg.found",
+			prober.FFmpegPath() != "",
+			"ffprobe.found",
+			prober.Available(),
 		)
 	} else {
 		go transcoder.Start(ctx)
@@ -327,19 +343,22 @@ func NewFromConfig(ctx context.Context) (*App, error) {
 		prober,
 		libraryScanner{client: dbClient, jobs: sched},
 	)
-	registerLibraryHooks(dbClient, extMgr.LibraryChanged)
 	authMW := middleware.NewAuth(
 		authSvc,
 		apiFailureLimiter(),
 		authExcludePaths,
 		extMgr.SelfAuthenticated,
 	)
+	startExtensions(ctx, dbClient, extMgr)
+	// After the library hooks, so an import it starts reaches the extensions,
+	// and off the boot path: each record costs a stat of its save path, and an
+	// audio hold a probe of each file it names, which a stalled network mount
+	// would hold for minutes.
 	go func() {
-		defer observability.RecoverPanic(ctx, "extension reconcile", func() {
-			slog.ErrorContext(ctx, "extensions stay off after a panic at boot")
-		})
-		if err := extMgr.Reconcile(ctx); err != nil {
-			slog.ErrorContext(ctx, "could not start extensions", "error", err)
+		defer observability.RecoverPanic(ctx, "held import re-verify", nil)
+		err := imp.ReverifyAfterUpgrade(ctx, buildinfo.ID())
+		if err != nil && ctx.Err() == nil {
+			slog.WarnContext(ctx, "re-verifying held imports failed", "error", err)
 		}
 	}()
 
@@ -364,6 +383,15 @@ func NewFromConfig(ctx context.Context) (*App, error) {
 	)
 	tvMissing := rss.NewEpisodeMissingSearcher(store, indexerSvc, dlManager)
 	tvFeedScanner := rss.NewTVFeedScanner(store, indexerSvc, dlManager)
+
+	failoverSvc := failover.New(
+		store,
+		dlManager.(download.Replacer),
+		failover.Searchers{
+			Movies: missingSearcher, Series: tvMissing,
+			Music: musicSvc, Books: bookSvc,
+		},
+	)
 
 	// currentInterval is the interval a job runs at now, which an admin may
 	// have changed since boot; d is the one it was registered with.
@@ -552,6 +580,23 @@ func NewFromConfig(ctx context.Context) (*App, error) {
 	if err := purgeUploads(ctx); err != nil {
 		slog.WarnContext(ctx, "boot upload sweep failed", "error", err)
 	}
+	sched.Register(
+		"title-removals",
+		time.Minute,
+		removals.Run,
+		scheduler.WithSystem(),
+	)
+	// Apart from the monitor, whose pass it would hold up: replacing a
+	// download searches every indexer.
+	sched.Register(
+		"stalled-downloads",
+		time.Minute,
+		failoverSvc.Run,
+		scheduler.WithSystem(),
+	)
+	// What a process that died after a title's delete still owes. Off the
+	// boot path: the builtin engine answers only once its restore is done.
+	removals.Start(ctx)
 
 	if err := jobsstate.Seed(ctx, dbClient, sched.List()); err != nil {
 		dbClient.Close()
@@ -592,6 +637,7 @@ func NewFromConfig(ctx context.Context) (*App, error) {
 		Metadata:        tmdb,
 		Indexers:        indexerSvc,
 		Downloads:       dlManager,
+		Replacer:        failoverSvc,
 		MediaServers:    mediaServerSvc,
 		ExtensionHost:   extMgr,
 		RefreshStatus:   dispatcher,
@@ -616,6 +662,7 @@ func NewFromConfig(ctx context.Context) (*App, error) {
 		Hygiene:         hygieneSvc,
 		Importer:        imp,
 		TrackPlans:      imp,
+		Reverifier:      imp,
 		Prober:          prober,
 		Transcoder:      transcoder,
 		Music:           musicSvc,

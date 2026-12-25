@@ -57,6 +57,10 @@ type DownloadRecord struct {
 	ReplaceMode downloadrecord.ReplaceMode `json:"replace_mode,omitempty"`
 	// HoldReasons holds the value of the "hold_reasons" field.
 	HoldReasons []schema.HoldReason `json:"hold_reasons,omitempty"`
+	// HeldBuild holds the value of the "held_build" field.
+	HeldBuild string `json:"held_build,omitempty"`
+	// ReverifiedReasons holds the value of the "reverified_reasons" field.
+	ReverifiedReasons []schema.HoldReason `json:"reverified_reasons,omitempty"`
 	// VerificationBypassed holds the value of the "verification_bypassed" field.
 	VerificationBypassed bool `json:"verification_bypassed,omitempty"`
 	// TrackAssignments holds the value of the "track_assignments" field.
@@ -71,10 +75,28 @@ type DownloadRecord struct {
 	SelectionState downloadrecord.SelectionState `json:"selection_state,omitempty"`
 	// BookKind holds the value of the "book_kind" field.
 	BookKind downloadrecord.BookKind `json:"book_kind,omitempty"`
+	// Scope holds the value of the "scope" field.
+	Scope downloadrecord.Scope `json:"scope,omitempty"`
 	// Rejected holds the value of the "rejected" field.
 	Rejected bool `json:"rejected,omitempty"`
+	// RejectedAt holds the value of the "rejected_at" field.
+	RejectedAt *time.Time `json:"rejected_at,omitempty"`
+	// RejectedReason holds the value of the "rejected_reason" field.
+	RejectedReason downloadrecord.RejectedReason `json:"rejected_reason,omitempty"`
 	// Uploaded holds the value of the "uploaded" field.
 	Uploaded bool `json:"uploaded,omitempty"`
+	// ProgressBytes holds the value of the "progress_bytes" field.
+	ProgressBytes int64 `json:"progress_bytes,omitempty"`
+	// IdleSeconds holds the value of the "idle_seconds" field.
+	IdleSeconds uint32 `json:"idle_seconds,omitempty"`
+	// Automatic holds the value of the "automatic" field.
+	Automatic bool `json:"automatic,omitempty"`
+	// Replacements holds the value of the "replacements" field.
+	Replacements uint8 `json:"replacements,omitempty"`
+	// ReplaceSearchedAt holds the value of the "replace_searched_at" field.
+	ReplaceSearchedAt *time.Time `json:"replace_searched_at,omitempty"`
+	// ReplacedBy holds the value of the "replaced_by" field.
+	ReplacedBy string `json:"replaced_by,omitempty"`
 	// Edges holds the relations/edges for other nodes in the graph.
 	// The values are being populated by the DownloadRecordQuery when eager-loading is set.
 	Edges                    DownloadRecordEdges `json:"edges"`
@@ -199,15 +221,15 @@ func (*DownloadRecord) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
-		case downloadrecord.FieldHoldReasons, downloadrecord.FieldTrackAssignments, downloadrecord.FieldFolderAssignments, downloadrecord.FieldSelectedFiles:
+		case downloadrecord.FieldHoldReasons, downloadrecord.FieldReverifiedReasons, downloadrecord.FieldTrackAssignments, downloadrecord.FieldFolderAssignments, downloadrecord.FieldSelectedFiles:
 			values[i] = new([]byte)
-		case downloadrecord.FieldVerificationBypassed, downloadrecord.FieldRejected, downloadrecord.FieldUploaded:
+		case downloadrecord.FieldVerificationBypassed, downloadrecord.FieldRejected, downloadrecord.FieldUploaded, downloadrecord.FieldAutomatic:
 			values[i] = new(sql.NullBool)
-		case downloadrecord.FieldID, downloadrecord.FieldSize, downloadrecord.FieldImportAttempts, downloadrecord.FieldSelectedBytes:
+		case downloadrecord.FieldID, downloadrecord.FieldSize, downloadrecord.FieldImportAttempts, downloadrecord.FieldSelectedBytes, downloadrecord.FieldProgressBytes, downloadrecord.FieldIdleSeconds, downloadrecord.FieldReplacements:
 			values[i] = new(sql.NullInt64)
-		case downloadrecord.FieldTitle, downloadrecord.FieldQuality, downloadrecord.FieldStatus, downloadrecord.FieldTorrentHash, downloadrecord.FieldReleaseGroup, downloadrecord.FieldSavePath, downloadrecord.FieldFailureReason, downloadrecord.FieldIndexerName, downloadrecord.FieldDownloadClientName, downloadrecord.FieldReplaceMode, downloadrecord.FieldSelectionState, downloadrecord.FieldBookKind:
+		case downloadrecord.FieldTitle, downloadrecord.FieldQuality, downloadrecord.FieldStatus, downloadrecord.FieldTorrentHash, downloadrecord.FieldReleaseGroup, downloadrecord.FieldSavePath, downloadrecord.FieldFailureReason, downloadrecord.FieldIndexerName, downloadrecord.FieldDownloadClientName, downloadrecord.FieldReplaceMode, downloadrecord.FieldHeldBuild, downloadrecord.FieldSelectionState, downloadrecord.FieldBookKind, downloadrecord.FieldScope, downloadrecord.FieldRejectedReason, downloadrecord.FieldReplacedBy:
 			values[i] = new(sql.NullString)
-		case downloadrecord.FieldCreateTime, downloadrecord.FieldUpdateTime, downloadrecord.FieldImportedAt:
+		case downloadrecord.FieldCreateTime, downloadrecord.FieldUpdateTime, downloadrecord.FieldImportedAt, downloadrecord.FieldRejectedAt, downloadrecord.FieldReplaceSearchedAt:
 			values[i] = new(sql.NullTime)
 		case downloadrecord.ForeignKeys[0]: // album_download_records
 			values[i] = new(sql.NullInt64)
@@ -341,6 +363,20 @@ func (_m *DownloadRecord) assignValues(columns []string, values []any) error {
 					return fmt.Errorf("unmarshal field hold_reasons: %w", err)
 				}
 			}
+		case downloadrecord.FieldHeldBuild:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field held_build", values[i])
+			} else if value.Valid {
+				_m.HeldBuild = value.String
+			}
+		case downloadrecord.FieldReverifiedReasons:
+			if value, ok := values[i].(*[]byte); !ok {
+				return fmt.Errorf("unexpected type %T for field reverified_reasons", values[i])
+			} else if value != nil && len(*value) > 0 {
+				if err := json.Unmarshal(*value, &_m.ReverifiedReasons); err != nil {
+					return fmt.Errorf("unmarshal field reverified_reasons: %w", err)
+				}
+			}
 		case downloadrecord.FieldVerificationBypassed:
 			if value, ok := values[i].(*sql.NullBool); !ok {
 				return fmt.Errorf("unexpected type %T for field verification_bypassed", values[i])
@@ -389,17 +425,73 @@ func (_m *DownloadRecord) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.BookKind = downloadrecord.BookKind(value.String)
 			}
+		case downloadrecord.FieldScope:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field scope", values[i])
+			} else if value.Valid {
+				_m.Scope = downloadrecord.Scope(value.String)
+			}
 		case downloadrecord.FieldRejected:
 			if value, ok := values[i].(*sql.NullBool); !ok {
 				return fmt.Errorf("unexpected type %T for field rejected", values[i])
 			} else if value.Valid {
 				_m.Rejected = value.Bool
 			}
+		case downloadrecord.FieldRejectedAt:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field rejected_at", values[i])
+			} else if value.Valid {
+				_m.RejectedAt = new(time.Time)
+				*_m.RejectedAt = value.Time
+			}
+		case downloadrecord.FieldRejectedReason:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field rejected_reason", values[i])
+			} else if value.Valid {
+				_m.RejectedReason = downloadrecord.RejectedReason(value.String)
+			}
 		case downloadrecord.FieldUploaded:
 			if value, ok := values[i].(*sql.NullBool); !ok {
 				return fmt.Errorf("unexpected type %T for field uploaded", values[i])
 			} else if value.Valid {
 				_m.Uploaded = value.Bool
+			}
+		case downloadrecord.FieldProgressBytes:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field progress_bytes", values[i])
+			} else if value.Valid {
+				_m.ProgressBytes = value.Int64
+			}
+		case downloadrecord.FieldIdleSeconds:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field idle_seconds", values[i])
+			} else if value.Valid {
+				_m.IdleSeconds = uint32(value.Int64)
+			}
+		case downloadrecord.FieldAutomatic:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field automatic", values[i])
+			} else if value.Valid {
+				_m.Automatic = value.Bool
+			}
+		case downloadrecord.FieldReplacements:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field replacements", values[i])
+			} else if value.Valid {
+				_m.Replacements = uint8(value.Int64)
+			}
+		case downloadrecord.FieldReplaceSearchedAt:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field replace_searched_at", values[i])
+			} else if value.Valid {
+				_m.ReplaceSearchedAt = new(time.Time)
+				*_m.ReplaceSearchedAt = value.Time
+			}
+		case downloadrecord.FieldReplacedBy:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field replaced_by", values[i])
+			} else if value.Valid {
+				_m.ReplacedBy = value.String
 			}
 		case downloadrecord.ForeignKeys[0]:
 			if value, ok := values[i].(*sql.NullInt64); !ok {
@@ -569,6 +661,12 @@ func (_m *DownloadRecord) String() string {
 	builder.WriteString("hold_reasons=")
 	builder.WriteString(fmt.Sprintf("%v", _m.HoldReasons))
 	builder.WriteString(", ")
+	builder.WriteString("held_build=")
+	builder.WriteString(_m.HeldBuild)
+	builder.WriteString(", ")
+	builder.WriteString("reverified_reasons=")
+	builder.WriteString(fmt.Sprintf("%v", _m.ReverifiedReasons))
+	builder.WriteString(", ")
 	builder.WriteString("verification_bypassed=")
 	builder.WriteString(fmt.Sprintf("%v", _m.VerificationBypassed))
 	builder.WriteString(", ")
@@ -590,11 +688,42 @@ func (_m *DownloadRecord) String() string {
 	builder.WriteString("book_kind=")
 	builder.WriteString(fmt.Sprintf("%v", _m.BookKind))
 	builder.WriteString(", ")
+	builder.WriteString("scope=")
+	builder.WriteString(fmt.Sprintf("%v", _m.Scope))
+	builder.WriteString(", ")
 	builder.WriteString("rejected=")
 	builder.WriteString(fmt.Sprintf("%v", _m.Rejected))
 	builder.WriteString(", ")
+	if v := _m.RejectedAt; v != nil {
+		builder.WriteString("rejected_at=")
+		builder.WriteString(v.Format(time.ANSIC))
+	}
+	builder.WriteString(", ")
+	builder.WriteString("rejected_reason=")
+	builder.WriteString(fmt.Sprintf("%v", _m.RejectedReason))
+	builder.WriteString(", ")
 	builder.WriteString("uploaded=")
 	builder.WriteString(fmt.Sprintf("%v", _m.Uploaded))
+	builder.WriteString(", ")
+	builder.WriteString("progress_bytes=")
+	builder.WriteString(fmt.Sprintf("%v", _m.ProgressBytes))
+	builder.WriteString(", ")
+	builder.WriteString("idle_seconds=")
+	builder.WriteString(fmt.Sprintf("%v", _m.IdleSeconds))
+	builder.WriteString(", ")
+	builder.WriteString("automatic=")
+	builder.WriteString(fmt.Sprintf("%v", _m.Automatic))
+	builder.WriteString(", ")
+	builder.WriteString("replacements=")
+	builder.WriteString(fmt.Sprintf("%v", _m.Replacements))
+	builder.WriteString(", ")
+	if v := _m.ReplaceSearchedAt; v != nil {
+		builder.WriteString("replace_searched_at=")
+		builder.WriteString(v.Format(time.ANSIC))
+	}
+	builder.WriteString(", ")
+	builder.WriteString("replaced_by=")
+	builder.WriteString(_m.ReplacedBy)
 	builder.WriteByte(')')
 	return builder.String()
 }

@@ -1,9 +1,9 @@
 <script lang="ts">
 	import Button from "@components/shared/Button.svelte";
+	import HealthPill from "./HealthPill.svelte";
 	import { onMount, tick, onDestroy } from "svelte";
 	import { fade, fly } from "svelte/transition";
 	import { cubicOut } from "svelte/easing";
-	import { createQuery } from "@tanstack/svelte-query";
 	import { activeRoute } from "@roxi/routify";
 	import {
 		Search,
@@ -15,13 +15,11 @@
 		FolderInput,
 		X,
 	} from "@lucide/svelte";
-	import { api } from "@lib/api";
 	import { auth } from "@lib/auth.svelte";
 	import { SETTINGS_TITLES } from "@lib/settings-nav.svelte";
-	import { pageTitle } from "@lib/page-title.svelte";
+	import { pageTitle, sectionFor } from "@lib/page-title.svelte";
 	import { selectionHeader } from "@lib/selection-header.svelte";
 	import { twMerge } from "tailwind-merge";
-	import type { SystemInfo } from "@lib/types";
 	import { toast } from "@lib/toast";
 	import { isApple, modKey } from "@lib/platform";
 	import { openAdd } from "@lib/add-flow";
@@ -47,25 +45,8 @@
 	// section's name (or what the page claimed through pageTitle), a named
 	// sub-page (settings) ends its breadcrumb on its title, and a record's
 	// detail page keeps a plain trail — its hero carries the h1. Pages do not
-	// set an h1 of their own, so the heading never moves between tabs.
-	const SECTIONS: { prefix: string; label: string }[] = [
-		{ prefix: "/", label: i18n.nav_dashboard() },
-		{ prefix: "/movies", label: i18n.movies_label() },
-		{ prefix: "/series", label: i18n.settings_series() },
-		{ prefix: "/music", label: i18n.music_label() },
-		{ prefix: "/books", label: i18n.books_label() },
-		{ prefix: "/activity", label: i18n.nav_activity() },
-		{ prefix: "/torrents", label: i18n.torrent_label() },
-		{ prefix: "/transcoding", label: i18n.transcode_label() },
-		{ prefix: "/metadata-changes", label: i18n.nav_metadata_changes() },
-		{ prefix: "/calendar", label: i18n.common_calendar() },
-		{ prefix: "/requests", label: i18n.requests_label() },
-		{ prefix: "/imports", label: i18n.imports_label() },
-		{ prefix: "/stats", label: i18n.stats_label() },
-		{ prefix: "/account", label: i18n.common_account() },
-		{ prefix: "/settings", label: i18n.nav_settings() },
-		{ prefix: "/search", label: i18n.common_search() },
-	];
+	// set an h1 of their own, so the heading never moves between tabs. The
+	// sections are listed in lib/page-title, which the document title shares.
 
 	// Sub-pages are named by their full path, from the same titles their own
 	// page heading uses. Deriving the crumb from the slug ("media-servers" →
@@ -88,14 +69,10 @@
 			.join(" ");
 	}
 
-	let root = $derived(
-		SECTIONS.find(
-			(s) => pathname === s.prefix || pathname.startsWith(`${s.prefix}/`),
-		),
-	);
+	let root = $derived(sectionFor(pathname));
 	let barTitle = $derived(
 		root && !pathname.slice(root.prefix.length).replace(/^\//, "")
-			? (pageTitle.valueFor(pathname) ?? root.label)
+			? (pageTitle.valueFor(pathname) ?? root.label())
 			: "",
 	);
 	const titleClass =
@@ -112,7 +89,7 @@
 		const rest = pathname.slice(root.prefix.length).replace(/^\//, "");
 		if (!rest) return [];
 		const segments = rest.split("/").filter(Boolean);
-		const trail: Crumb[] = [{ label: root.label, href: root.prefix }];
+		const trail: Crumb[] = [{ label: root.label(), href: root.prefix }];
 		let href = root.prefix;
 		segments.forEach((seg, i) => {
 			href += `/${seg}`;
@@ -124,32 +101,6 @@
 		});
 		return trail;
 	});
-
-	const systemQuery = createQuery<SystemInfo>(() => ({
-		queryKey: ["system", "info"],
-		queryFn: () => api<SystemInfo>("/system/info"),
-		enabled: auth.isAdmin,
-		retry: false,
-	}));
-
-	type Health = "healthy" | "degraded" | "down";
-	let health = $derived.by<Health>(() => {
-		const info = systemQuery.data;
-		if (!info) return "healthy";
-		const kinds = [info.data_usage?.kind, info.db_usage?.kind];
-		if (kinds.includes("err")) return "down";
-		if (kinds.includes("warn") || info.https_warn || info.ffmpeg_warn || info.hardcover_auth_warn || info.library_offline?.length) return "degraded";
-		return "healthy";
-	});
-
-	// `health` stays the enum — it drives the `health-${health}` class. Display
-	// text goes through a separate lookup.
-	const HEALTH_LABELS: Record<Health, string> = {
-		healthy: i18n.lc_healthy(),
-		degraded: i18n.lc_degraded(),
-		down: i18n.lc_down(),
-	};
-	let healthLabel = $derived(HEALTH_LABELS[health]);
 
 	// Shared by the search bar's two forms (link and palette button); each adds
 	// the display that shows it for its pointer.
@@ -421,13 +372,7 @@
 		</button>
 
 		{#if auth.isAdmin}
-			<div
-				class={`health-pill health-${health} hidden items-center gap-2 rounded-full px-3 py-1.5 font-mono text-[11px] uppercase tracking-[0.08em] md:inline-flex`}
-				title={i18n.health_system({ state: healthLabel })}
-			>
-				<span aria-hidden="true" class="health-dot h-1.5 w-1.5 rounded-full"></span>
-				<span>{healthLabel}</span>
-			</div>
+			<HealthPill />
 		{/if}
 	</div>
 
@@ -532,46 +477,5 @@
 		top: var(--menu-top);
 		right: var(--menu-right);
 		width: var(--menu-width);
-	}
-	.health-pill.health-healthy {
-		background-color: rgb(34 197 94 / 0.1);
-		border: 1px solid rgb(34 197 94 / 0.22);
-		color: var(--status-available);
-	}
-	.health-pill.health-degraded {
-		background-color: rgb(245 158 11 / 0.1);
-		border: 1px solid rgb(245 158 11 / 0.22);
-		color: var(--status-wanted);
-	}
-	.health-pill.health-down {
-		background-color: rgb(239 68 68 / 0.1);
-		border: 1px solid rgb(239 68 68 / 0.22);
-		color: var(--status-failed);
-	}
-	.health-pill.health-healthy .health-dot {
-		background-color: var(--status-available);
-		animation: health-pulse 2s var(--ease) infinite;
-	}
-	.health-pill.health-degraded .health-dot {
-		background-color: var(--status-wanted);
-	}
-	.health-pill.health-down .health-dot {
-		background-color: var(--status-failed);
-	}
-	@keyframes health-pulse {
-		0% {
-			box-shadow: 0 0 0 0 rgb(34 197 94 / 0.4);
-		}
-		70% {
-			box-shadow: 0 0 0 6px rgb(34 197 94 / 0);
-		}
-		100% {
-			box-shadow: 0 0 0 0 rgb(34 197 94 / 0);
-		}
-	}
-	@media (prefers-reduced-motion: reduce) {
-		.health-pill.health-healthy .health-dot {
-			animation: none;
-		}
 	}
 </style>

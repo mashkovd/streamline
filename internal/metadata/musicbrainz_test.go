@@ -79,6 +79,67 @@ var _ = Describe("MusicBrainz provider", Label("unit", "metadata"), func() {
 		Expect(got).To(Equal("http://mb.lan:5000/ws/2/artist"))
 	})
 
+	Describe("a merged entity's redirect", func() {
+		redirect := func(location string) *http.Response {
+			r := jsonResponse(301, `{}`)
+			r.Header.Set("Location", location)
+			return r
+		}
+
+		It("is followed on the configured server, whatever host it names", func() {
+			configtest.Setup(map[string]any{
+				"metadata": map[string]any{"musicbrainz_url": "http://mb.lan:5000"},
+			})
+			mb = NewMusicBrainz()
+			mb.limiter = newMBLimiter(0, 0)
+			var asked []string
+			mb.client.Transport = mbRoundTripper(
+				func(r *http.Request) (*http.Response, error) {
+					asked = append(asked, r.URL.Host+r.URL.Path+"?"+r.URL.RawQuery)
+					if r.URL.Path == "/ws/2/release/rel-old" {
+						return redirect(
+							"http://localhost:5000/ws/2/release/rel-new?fmt=json",
+						), nil
+					}
+					return jsonResponse(200, `{"id":"rel-new"}`), nil
+				},
+			)
+			id, err := mb.ResolveRelease(ctx, "rel-old")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(id).To(Equal("rel-new"))
+			Expect(asked).To(Equal([]string{
+				"mb.lan:5000/ws/2/release/rel-old?fmt=json",
+				"mb.lan:5000/ws/2/release/rel-new?fmt=json",
+			}))
+		})
+
+		It("gives up on a chain of them", func() {
+			calls := 0
+			mb.client.Transport = mbRoundTripper(
+				func(r *http.Request) (*http.Response, error) {
+					calls++
+					return redirect(
+						fmt.Sprintf("/ws/2/release/rel-%d", calls),
+					), nil
+				},
+			)
+			_, err := mb.ResolveRelease(ctx, "rel-0")
+			Expect(err).To(HaveOccurred())
+			Expect(calls).To(Equal(maxMBRedirects + 1))
+		})
+
+		It("is an error when it leaves the web service", func() {
+			mb.client.Transport = mbRoundTripper(
+				func(*http.Request) (*http.Response, error) {
+					return redirect("https://example.org/login"), nil
+				},
+			)
+			_, err := mb.ResolveRelease(ctx, "rel-0")
+			Expect(err).To(HaveOccurred())
+			Expect(err).NotTo(MatchError(ErrNotFound))
+		})
+	})
+
 	DescribeTable(
 		"paces calls by the configured interval, background at twice it",
 		func(raw string, limit rate.Limit, gap time.Duration) {
@@ -570,38 +631,228 @@ var _ = Describe("MusicBrainz provider", Label("unit", "metadata"), func() {
 			return &incs
 		}
 
-		It("reads a track's other titles off a pseudo-release", func() {
-			track := func(title string) string {
-				return `{"id":"rel","media":[{"position":1,"format":"CD","tracks":[
-					{"id":"t-1","position":1,"title":"` + title + `","recording":{"id":"rec-1"}}]}]}`
+		Context("filling track aliases", func() {
+			type aliasRelease struct {
+				id, title, status, date, script, track, recording string
 			}
-			var alias []string
-			mb.client.Transport = mbRoundTripper(
-				func(r *http.Request) (*http.Response, error) {
-					switch r.URL.Path {
-					case "/ws/2/release-group/rg-1":
-						return jsonResponse(
-							200,
-							`{"id":"rg-1","title":"Сказка","releases":[
-							{"id":"rel-1","title":"Сказка","status":"Official","date":"2018","text-representation":{"script":"Cyrl"},"media":[{"format":"CD","track-count":1}]},
-							{"id":"rel-9","title":"Skazka","status":"Pseudo-Release","text-representation":{"script":"Latn"},"media":[{"format":"CD","track-count":1}]}]}`,
-						), nil
-					case "/ws/2/release/rel-1":
-						return jsonResponse(200, track("Привет")), nil
-					case "/ws/2/release/rel-9":
-						alias = append(alias, r.URL.Query().Get("inc"))
-						return jsonResponse(200, track("Privet")), nil
+			releaseJSON := func(r aliasRelease, tracks bool) string {
+				media := `{"position":1,"format":"Digital Media","track-count":1}`
+				if tracks {
+					media = `{"position":1,"format":"Digital Media","tracks":[{"id":"t-` + r.id +
+						`","position":1,"title":"` + r.track + `","recording":{"id":"` + r.recording + `"}}]}`
+				}
+				return `{"id":"` + r.id + `","title":"` + r.title + `","status":"` + r.status +
+					`","date":"` + r.date + `","text-representation":{"script":"` + r.script +
+					`"},"media":[` + media + `]}`
+			}
+			serveAliases := func(browse func(*http.Request) *http.Response, rels ...aliasRelease) *[]url.Values {
+				var browses []url.Values
+				list := func(tracks bool) string {
+					rows := make([]string, len(rels))
+					for i, r := range rels {
+						rows[i] = releaseJSON(r, tracks)
 					}
-					return jsonResponse(404, `{}`), nil
+					return strings.Join(rows, ",")
+				}
+				mb.client.Transport = mbRoundTripper(
+					func(r *http.Request) (*http.Response, error) {
+						switch r.URL.Path {
+						case "/ws/2/release-group/rg-1":
+							return jsonResponse(
+								200,
+								`{"id":"rg-1","title":"Сказка","releases":[`+list(
+									false,
+								)+`]}`,
+							), nil
+						case "/ws/2/release/" + rels[0].id:
+							return jsonResponse(200, releaseJSON(rels[0], true)), nil
+						case "/ws/2/release":
+							browses = append(browses, r.URL.Query())
+							if browse != nil {
+								return browse(r), nil
+							}
+							return jsonResponse(
+								200,
+								fmt.Sprintf(`{"release-count":%d,"releases":[%s]}`,
+									len(rels), list(true)),
+							), nil
+						}
+						return jsonResponse(404, `{}`), nil
+					},
+				)
+				return &browses
+			}
+			followed := aliasRelease{
+				"rel-1",
+				"Сказка",
+				"Official",
+				"2018",
+				"Cyrl",
+				"Привет",
+				"rec-1",
+			}
+
+			It(
+				"reads the title a pseudo-release gives the followed recording",
+				func() {
+					browses := serveAliases(
+						nil,
+						followed,
+						aliasRelease{
+							"rel-9",
+							"Skazka",
+							"Pseudo-Release",
+							"",
+							"Latn",
+							"Privet",
+							"rec-1",
+						},
+					)
+
+					rg, err := mb.GetReleaseGroup(ctx, "rg-1")
+
+					Expect(err).NotTo(HaveOccurred())
+					Expect(rg.ReleaseMBID).To(Equal("rel-1"))
+					Expect(rg.Tracks).To(HaveLen(1))
+					Expect(rg.Tracks[0].Title).To(Equal("Привет"))
+					Expect(rg.Tracks[0].Aliases).To(Equal([]string{"Privet"}))
+					Expect(*browses).To(HaveLen(1))
+					Expect((*browses)[0].Get("release-group")).To(Equal("rg-1"))
+					Expect((*browses)[0].Get("inc")).To(Equal("recordings"))
 				},
 			)
-			rg, err := mb.GetReleaseGroup(ctx, "rg-1")
-			Expect(err).NotTo(HaveOccurred())
-			Expect(alias).To(Equal([]string{"recordings"}))
-			Expect(rg.ReleaseMBID).To(Equal("rel-1"))
-			Expect(rg.Tracks).To(HaveLen(1))
-			Expect(rg.Tracks[0].Title).To(Equal("Привет"))
-			Expect(rg.Tracks[0].Aliases).To(Equal([]string{"Privet"}))
+
+			It(
+				"finds the release sharing the recording behind others of the same title",
+				func() {
+					serveAliases(
+						nil,
+						followed,
+						aliasRelease{
+							"rel-2",
+							"Skazka",
+							"Official",
+							"2019",
+							"Latn",
+							"Privyet",
+							"rec-2",
+						},
+						aliasRelease{
+							"rel-3",
+							"Skazka",
+							"Official",
+							"2019",
+							"Latn",
+							"Privyet",
+							"rec-3",
+						},
+						aliasRelease{
+							"rel-9",
+							"Skazka",
+							"Pseudo-Release",
+							"",
+							"Latn",
+							"Privet",
+							"rec-1",
+						},
+					)
+
+					rg, err := mb.GetReleaseGroup(ctx, "rg-1")
+
+					Expect(err).NotTo(HaveOccurred())
+					Expect(rg.Tracks[0].Aliases).To(Equal([]string{"Privet"}))
+				},
+			)
+
+			It(
+				"reads an official release in a script when the followed one names none",
+				func() {
+					serveAliases(
+						nil,
+						aliasRelease{
+							"rel-1",
+							"リベリオン",
+							"Official",
+							"2018",
+							"",
+							"リベリオン",
+							"rec-1",
+						},
+						aliasRelease{
+							"rel-2",
+							"Rebellion",
+							"Official",
+							"2019",
+							"Latn",
+							"Rebellion",
+							"rec-1",
+						},
+					)
+
+					rg, err := mb.GetReleaseGroup(ctx, "rg-1")
+
+					Expect(err).NotTo(HaveOccurred())
+					Expect(rg.Tracks[0].Aliases).To(Equal([]string{"Rebellion"}))
+				},
+			)
+
+			It("spends no browse on a group in one script", func() {
+				browses := serveAliases(
+					nil,
+					followed,
+					aliasRelease{
+						"rel-2",
+						"Сказка",
+						"Official",
+						"2019",
+						"Cyrl",
+						"Привет",
+						"rec-1",
+					},
+				)
+
+				rg, err := mb.GetReleaseGroup(ctx, "rg-1")
+
+				Expect(err).NotTo(HaveOccurred())
+				Expect(rg.Tracks[0].Aliases).To(BeEmpty())
+				Expect(*browses).To(BeEmpty())
+			})
+
+			It(
+				"leaves the tracks without aliases when the releases cannot be read",
+				func() {
+					serveAliases(
+						func(*http.Request) *http.Response { return jsonResponse(500, `{}`) },
+						followed,
+						aliasRelease{
+							"rel-9",
+							"Skazka",
+							"Pseudo-Release",
+							"",
+							"Latn",
+							"Privet",
+							"rec-1",
+						},
+					)
+
+					rg, err := mb.GetReleaseGroup(ctx, "rg-1")
+
+					Expect(err).NotTo(HaveOccurred())
+					Expect(rg.Tracks[0].Aliases).To(BeEmpty())
+				},
+			)
+
+			It("fails on a rate limit", func() {
+				serveAliases(func(*http.Request) *http.Response {
+					resp := jsonResponse(503, `{}`)
+					resp.Header.Set("Retry-After", "7")
+					return resp
+				}, followed, aliasRelease{"rel-9", "Skazka", "Pseudo-Release", "", "Latn", "Privet", "rec-1"})
+
+				_, err := mb.GetReleaseGroup(ctx, "rg-1")
+
+				Expect(err).To(MatchError(ErrRateLimited))
+			})
 		})
 
 		It("lists the editions oldest first, leaving out what has no audio", func() {
@@ -788,6 +1039,28 @@ var _ = Describe("MusicBrainz provider", Label("unit", "metadata"), func() {
 					Expect(rg.EditionListed).To(BeFalse())
 				},
 			)
+		})
+
+		Describe("ReleaseGroupOf", func() {
+			It("names the group a release is filed under", func() {
+				serve(func(inc string) *http.Response {
+					Expect(inc).To(Equal("release-groups"))
+					return jsonResponse(
+						200,
+						`{"id":"rel-1","release-group":{"id":"rg-2","title":"Nevermind"}}`,
+					)
+				})
+				id, title, err := mb.ReleaseGroupOf(ctx, "rel-1")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(id).To(Equal("rg-2"))
+				Expect(title).To(Equal("Nevermind"))
+			})
+
+			It("reports a deleted release as not found", func() {
+				serve(func(string) *http.Response { return jsonResponse(404, `{}`) })
+				_, _, err := mb.ReleaseGroupOf(ctx, "rel-1")
+				Expect(err).To(MatchError(ErrNotFound))
+			})
 		})
 
 		Describe("ResolveRelease", func() {
@@ -1414,6 +1687,135 @@ var _ = Describe("MusicBrainz provider", Label("unit", "metadata"), func() {
 					Formats:   []string{"cassette"},
 					Countries: []string{"US"},
 				})).To(Equal("de-cd"))
+			})
+
+			Describe("and a lyrics preference", func() {
+				// Chocolate Starfish: the worldwide digital release is the
+				// clean one, the explicit one carries no country.
+				starfish := []mbRelease{
+					{
+						ID:      "us-cd",
+						Status:  "Official",
+						Date:    "2000-10-17",
+						Country: "US",
+						Media:   []mbMedium{cdM},
+					},
+					{
+						ID:       "explicit",
+						Status:   "Official",
+						Date:     "2015-07-24",
+						Disambig: "explicit",
+						Media:    []mbMedium{digital},
+					},
+					{
+						ID:       "xw-clean",
+						Status:   "Official",
+						Date:     "2015-07-24",
+						Country:  "XW",
+						Disambig: "clean",
+						Media:    []mbMedium{digital},
+					},
+				}
+				xwDigital := func(lyrics string) config.MusicEditionsConfig {
+					return config.MusicEditionsConfig{
+						Formats:   []string{"digital"},
+						Countries: []string{"XW"},
+						Lyrics:    lyrics,
+					}
+				}
+
+				It(
+					"takes the uncensored release over the preferred country",
+					func() {
+						Expect(canonicalRelease(starfish, xwDigital("uncensored"))).
+							To(Equal("explicit"))
+						// Empty is the default.
+						Expect(canonicalRelease(starfish, xwDigital(""))).
+							To(Equal("explicit"))
+					},
+				)
+
+				It("takes the censored release first when asked to", func() {
+					Expect(canonicalRelease(starfish, xwDigital("censored"))).
+						To(Equal("xw-clean"))
+				})
+
+				It("ranks both alike with any", func() {
+					Expect(canonicalRelease(starfish, xwDigital("any"))).
+						To(Equal("xw-clean"))
+				})
+
+				It("ranks a censored release before a voiceless one", func() {
+					Expect(canonicalRelease([]mbRelease{
+						{
+							ID:       "instrumental",
+							Status:   "Official",
+							Date:     "2011-02-05",
+							Disambig: "instrumentals",
+							Media:    []mbMedium{cdM},
+						},
+						{
+							ID:       "edited",
+							Status:   "Official",
+							Date:     "2011-12-02",
+							Disambig: "edited tracks",
+							Media:    []mbMedium{cdM},
+						},
+						{
+							ID:     "sung",
+							Status: "Official",
+							Date:   "2011-12-02",
+							Media:  []mbMedium{cdM},
+						},
+					}, config.MusicEditionsConfig{Lyrics: "censored"})).
+						To(Equal("edited"))
+				})
+			})
+
+			It(
+				"ranks a release without its vocals last whatever lyrics says",
+				func() {
+					for _, lyrics := range []string{"", "uncensored", "censored", "any"} {
+						Expect(canonicalRelease([]mbRelease{
+							{
+								ID:       "karaoke",
+								Status:   "Official",
+								Date:     "2001-01-01",
+								Disambig: "Karaoke",
+								Media:    []mbMedium{digital},
+							},
+							{
+								ID:       "xw-instrumentals",
+								Status:   "Official",
+								Date:     "2001-01-01",
+								Country:  "XW",
+								Disambig: "instrumental",
+								Media:    []mbMedium{digital},
+							},
+							{
+								ID:     "de-cd",
+								Status: "Official",
+								Date:   "2014-06-24",
+								Media:  []mbMedium{cdM},
+							},
+						}, config.MusicEditionsConfig{
+							Formats:   []string{"digital"},
+							Countries: []string{"XW"},
+							Lyrics:    lyrics,
+						})).To(Equal("de-cd"), "lyrics %q", lyrics)
+					}
+				},
+			)
+
+			It("reads only whole words as censored", func() {
+				Expect(releaseVariant("uncensored", "uncensored")).To(Equal(0))
+				Expect(releaseVariant("unedited version", "uncensored")).To(Equal(0))
+				Expect(releaseVariant("explicit lyrics", "uncensored")).To(Equal(0))
+				Expect(releaseVariant("clean, edited", "uncensored")).To(Equal(1))
+				Expect(releaseVariant("Edited Tracks", "uncensored")).To(Equal(1))
+				Expect(releaseVariant("2023 Abbey Road remaster", "uncensored")).
+					To(Equal(0))
+				Expect(releaseVariant("a cappella", "any")).To(Equal(2))
 			})
 
 			It("counts a release mixing families as none of them", func() {

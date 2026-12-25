@@ -156,7 +156,11 @@ type SeedAdminCfg struct {
 }
 
 type OIDCConfig struct {
-	Name         string `koanf:"name"          validate:"required"`
+	// ID identifies the provider (ProviderID). Name is its former spelling,
+	// still read when ID is absent; Label is the text of its sign-in button.
+	ID           string `koanf:"id"            validate:"required_without=Name"`
+	Name         string `koanf:"name"          validate:"required_without=ID"`
+	Label        string `koanf:"label"`
 	Issuer       string `koanf:"issuer"        validate:"required,url"`
 	ClientID     string `koanf:"client_id"     validate:"required"`
 	ClientSecret string `koanf:"client_secret" validate:"required_without=ClientSecretFile,excluded_with=ClientSecretFile"`
@@ -324,12 +328,35 @@ type LibraryConfig struct {
 // as MusicBrainz's medium formats fold into them.
 var MusicEditionFormats = []string{"digital", "cd", "vinyl", "cassette"}
 
+// MusicEditionLyrics are the values of library.music_editions.lyrics.
+const (
+	// MusicEditionLyricsUncensored ranks a release MusicBrainz marks clean,
+	// edited or censored after every other one.
+	MusicEditionLyricsUncensored = "uncensored"
+	// MusicEditionLyricsCensored ranks such a release before every other one.
+	MusicEditionLyricsCensored = "censored"
+	// MusicEditionLyricsAny ranks both alike.
+	MusicEditionLyricsAny = "any"
+)
+
+// MusicEditionLyricsValues are the values library.music_editions.lyrics takes.
+var MusicEditionLyricsValues = []string{
+	MusicEditionLyricsUncensored,
+	MusicEditionLyricsCensored,
+	MusicEditionLyricsAny,
+}
+
 // MusicEditionsConfig orders the releases of a release group the album
-// follows when nobody picked one: the earliest official release among those
-// of the first format listed, then of the first country listed. Empty lists
-// leave the pick to the release dates alone. Runtime-editable; an album
-// holding files keeps the edition it follows.
+// follows when nobody picked one: an uncensored release before a censored
+// one (Lyrics), then the earliest official release among those of the first
+// format listed, then of the first country listed. Empty lists leave the
+// pick to the release dates alone. Runtime-editable; an album holding files
+// keeps the edition it follows.
 type MusicEditionsConfig struct {
+	// Lyrics says which of a censored and an uncensored release wins, read
+	// from the release's MusicBrainz disambiguation; empty reads as
+	// uncensored. It ranks before the formats.
+	Lyrics string `koanf:"lyrics" validate:"omitempty,oneof=uncensored censored any"`
 	// Formats are format families, preferred first: a release counts as one
 	// when every audio medium it carries is of it.
 	Formats []string `koanf:"formats" validate:"dive,oneof=digital cd vinyl cassette"`
@@ -341,14 +368,21 @@ type MusicEditionsConfig struct {
 // missingFileWaitOff is the missing_file_redownload_after value for never.
 const missingFileWaitOff = "off"
 
-// normalizeMissingFileWait reads a boolean missing_file_redownload_after as off.
-// A YAML 1.1 parser, Helm's among them, reads an unquoted off as false, and the
-// decoder would turn that into "0": no wait at all, deleting the rows the
-// operator asked to keep. It must run before every Unmarshal of file values.
-func normalizeMissingFileWait(k *koanf.Koanf) error {
-	const key = "library.missing_file_redownload_after"
-	if _, isBool := k.Get(key).(bool); isBool {
-		return k.Set(key, missingFileWaitOff)
+// normalizeOff reads a boolean missing_file_redownload_after or stall_timeout
+// as off. A YAML 1.1 parser, Helm's among them, reads an unquoted off as false,
+// and the decoder would turn that into "0": for the missing files no wait at
+// all, deleting the rows the operator asked to keep. It must run before every
+// Unmarshal of file values.
+func normalizeOff(k *koanf.Koanf) error {
+	for key, off := range map[string]string{
+		"library.missing_file_redownload_after": missingFileWaitOff,
+		"download.stall_timeout":                stallOff,
+	} {
+		if _, isBool := k.Get(key).(bool); isBool {
+			if err := k.Set(key, off); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -541,10 +575,53 @@ type DownloadConfig struct {
 	// SpaceReserveGB is in gigabytes of 10^9 bytes, kept free by both the
 	// grab check and uploads.
 	SpaceReserveGB uint8 `koanf:"space_reserve_gb"`
+	// StallTimeout is how long a download an automatic search picked can go
+	// without receiving anything before its release is blocked and the next
+	// best one takes its place: a Go duration of at least MinStallTimeout, or
+	// "off". Off in a file that does not name it, so an upgrade never starts
+	// replacing downloads by itself; a file written for a new install says
+	// newInstallStallTimeout.
+	StallTimeout string `koanf:"stall_timeout" validate:"required"`
 	// PathMappings translate a save path a download client reports into one
 	// streamline can open. Empty means both processes see the same paths,
 	// which is the single-host case.
 	PathMappings []PathMapping `koanf:"path_mappings" validate:"dive"`
+}
+
+// stallOff is the stall_timeout value for never.
+const stallOff = "off"
+
+// MinStallTimeout is the shortest stall_timeout. A swarm with few seeders goes
+// quiet for minutes at a time.
+const MinStallTimeout = time.Hour
+
+// StallWait reads stall_timeout. A value it cannot read counts as off, since
+// this setting removes downloads.
+func (c DownloadConfig) StallWait() (wait time.Duration, off bool) {
+	wait, err := time.ParseDuration(c.StallTimeout)
+	if err != nil || wait < MinStallTimeout {
+		return 0, true
+	}
+	return wait, false
+}
+
+// checkStallTimeout refuses what StallWait would read as off without the
+// operator having said so.
+func checkStallTimeout(v string) error {
+	if v == stallOff {
+		return nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return fmt.Errorf("download.stall_timeout: %w", err)
+	}
+	if d < MinStallTimeout {
+		return fmt.Errorf(
+			"download.stall_timeout: %s is too short, the minimum is %s",
+			v, MinStallTimeout,
+		)
+	}
+	return nil
 }
 
 // PathMapping rewrites one prefix of a download client's view of the
@@ -872,6 +949,9 @@ func (c *Config) checkInvariants() error {
 			))
 		}
 	}
+	if err := checkStallTimeout(c.Download.StallTimeout); err != nil {
+		errs = append(errs, err)
+	}
 	for _, o := range c.Server.CORSOrigins {
 		u, err := url.Parse(o)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
@@ -891,20 +971,35 @@ func (c *Config) checkInvariants() error {
 	// by the other's allow_admin.
 	seenOIDC := map[string]bool{}
 	for _, p := range c.Auth.OIDC {
-		if seenOIDC[p.Name] {
+		if p.ID != "" && p.Name != "" && p.ID != p.Name {
+			errs = append(errs, fmt.Errorf(
+				"auth.oidc %q: name %q differs from id; name is the former "+
+					"spelling of id, keep one of the two",
+				p.ID, p.Name,
+			))
+			continue
+		}
+		if p.ID != "" && !oidcProviderIDPattern.MatchString(p.ID) {
+			errs = append(errs, fmt.Errorf(
+				"auth.oidc %q: id may hold only a-z, 0-9, _ and -",
+				p.ID,
+			))
+			continue
+		}
+		if seenOIDC[p.ProviderID()] {
 			errs = append(
 				errs,
-				fmt.Errorf("auth.oidc: duplicate provider name %q", p.Name),
+				fmt.Errorf("auth.oidc: duplicate provider id %q", p.ProviderID()),
 			)
 			continue
 		}
-		seenOIDC[p.Name] = true
+		seenOIDC[p.ProviderID()] = true
 		for _, sc := range p.Scopes {
 			if !validOIDCScope(sc) {
 				errs = append(errs, fmt.Errorf(
 					"auth.oidc %q: scope %q is not a valid scope token "+
 						"(non-empty, printable ASCII, no space, quote or backslash)",
-					p.Name, sc,
+					p.ProviderID(), sc,
 				))
 			}
 		}
@@ -1246,6 +1341,7 @@ func defaults() map[string]any {
 		},
 		"library.music_editions.formats":   []string{},
 		"library.music_editions.countries": []string{},
+		"library.music_editions.lyrics":    MusicEditionLyricsUncensored,
 		"metadata.tmdb_api_key":            "",
 		"metadata.tmdb_api_key_file":       "",
 		"metadata.tvdb_api_key":            "",
@@ -1317,6 +1413,7 @@ func defaults() map[string]any {
 		"download.selection_grace":            "10m",
 		"download.space_check":                true,
 		"download.space_reserve_gb":           10,
+		"download.stall_timeout":              stallOff,
 		"download.path_mappings":              []PathMapping{},
 		"transcoding.enabled":                 false,
 		"transcoding.max_concurrent":          1,
@@ -1354,11 +1451,24 @@ func defaults() map[string]any {
 	}
 }
 
-// DumpDefaults writes the default configuration as YAML to w.
+// newInstallStallTimeout is the stall_timeout a new config file is written
+// with. The built-in default is off, which is what a file from before the
+// setting existed means by not naming it.
+const newInstallStallTimeout = "6h"
+
+// newInstallKoanf is what a new config file holds: the defaults, and the
+// settings a new install starts with on.
+func newInstallKoanf() *koanf.Koanf {
+	k := newDefaultsKoanf()
+	_ = k.Set("download.stall_timeout", newInstallStallTimeout)
+	return k
+}
+
+// DumpDefaults writes the configuration of a new install as YAML to w.
 // Output is a ready-to-use config file; running `config validate` on it
 // should succeed as is, since config load creates a missing data_dir.
 func DumpDefaults(w io.Writer) error {
-	k := newDefaultsKoanf()
+	k := newInstallKoanf()
 	out, err := k.Marshal(yaml.Parser())
 	if err != nil {
 		return err
@@ -1531,7 +1641,7 @@ func finalize(k, fileK *koanf.Koanf) (*Config, *envLayer, error) {
 		}
 	}
 
-	if err := normalizeMissingFileWait(k); err != nil {
+	if err := normalizeOff(k); err != nil {
 		return nil, nil, err
 	}
 	var cfg Config

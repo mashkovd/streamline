@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database/sqlite"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/datahearth/streamline/ent"
 	"github.com/datahearth/streamline/internal/dbbackup"
 
 	_ "modernc.org/sqlite"
@@ -776,7 +779,6 @@ var _ = Describe("pre-migration snapshot", Label("integration", "db"), func() {
 		calls = nil
 	})
 
-	//nolint:unparam // the hook's signature
 	record := func(_ context.Context, from uint) error {
 		calls = append(calls, from)
 		return nil
@@ -858,5 +860,273 @@ var _ = Describe("pre-migration snapshot", Label("integration", "db"), func() {
 		v, err := dbbackup.Validate(context.Background(), all[0].Path, latest)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(v.Version).To(Equal(prev))
+	})
+})
+
+const clearTitleReleaseGroupsVersion = 20261201120000
+
+var _ = Describe("title release group backfill", Label("integration", "db"), func() {
+	var sqlDB *sql.DB
+	var m *migrate.Migrate
+
+	exec := func(query string, args ...any) {
+		GinkgoHelper()
+		_, err := sqlDB.Exec(query, args...)
+		Expect(err).NotTo(HaveOccurred())
+	}
+
+	BeforeEach(func() {
+		var err error
+		sqlDB, err = sql.Open(
+			"sqlite",
+			"file:"+filepath.Join(GinkgoT().TempDir(), "groups.db"),
+		)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { Expect(sqlDB.Close()).To(Succeed()) })
+
+		src, err := iofs.New(migrationsFS, "migrations")
+		Expect(err).NotTo(HaveOccurred())
+		previous, err := src.Prev(clearTitleReleaseGroupsVersion)
+		Expect(err).NotTo(HaveOccurred())
+		drv, err := sqlite.WithInstance(sqlDB, &sqlite.Config{})
+		Expect(err).NotTo(HaveOccurred())
+		m, err = migrate.NewWithInstance("iofs", src, "sqlite", drv)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(m.Migrate(previous)).To(Succeed())
+
+		exec(`INSERT INTO movies
+		  (id, create_time, update_time, title, original_title, year, tmdb_id)
+		  VALUES (1, datetime('now'), datetime('now'), 'Half-Time', 'Half-Time', 2001, 11),
+		         (2, datetime('now'), datetime('now'), 'Alpha', 'Alpha', 2020, 12)`)
+		exec(`INSERT INTO tv_shows
+		  (id, create_time, update_time, title, year, tvdb_id)
+		  VALUES (1, datetime('now'), datetime('now'), 'Example Show', 2020, 22)`)
+		exec(`INSERT INTO seasons
+		  (id, create_time, update_time, number, tv_show_seasons)
+		  VALUES (1, datetime('now'), datetime('now'), 2, 1)`)
+		exec(`INSERT INTO episodes
+		  (id, create_time, update_time, number, title, season_episodes)
+		  VALUES (1, datetime('now'), datetime('now'), 4, 'Savez-Vous Danser', 1),
+		         (2, datetime('now'), datetime('now'), 5, 'The Well-Tempered Piano', 1),
+		         (3, datetime('now'), datetime('now'), 6, 'Un jour sans fin', 1),
+		         (4, datetime('now'), datetime('now'), 7, 'Pilot', 1)`)
+		file := func(id int, path, group, owner string, ownerID int) {
+			GinkgoHelper()
+			exec(`INSERT INTO media_files
+			  (id, create_time, update_time, path, size, release_group, `+owner+`)
+			  VALUES (?, datetime('now'), datetime('now'), ?, 1, ?, ?)`,
+				id, path, group, ownerID)
+		}
+		file(1, "/m/Half-Time (2001) [1080p].mkv", "Time", "movie_media_files", 1)
+		file(2, "/m/Alpha (2020) [1080p].mkv", "GRP", "movie_media_files", 2)
+		file(3, "/t/S02E04 - Savez-vous danser [2160p].mkv", "vous danser",
+			"episode_media_files", 1)
+		file(4, "/t/S02E05 - The Well Tempered Piano [2160p].mkv", "Tempered Piano",
+			"episode_media_files", 2)
+		file(5, "/t/S02E06 - Un jour sans fin [2160p].mkv", "GRP",
+			"episode_media_files", 3)
+		file(6, "/t/Half-Time S02E07 Pilot [2160p].mkv", "Time S02E07 Pilot",
+			"episode_media_files", 4)
+	})
+
+	It("clears a group read from a hyphenated title word and keeps the rest",
+		func() {
+			Expect(m.Migrate(clearTitleReleaseGroupsVersion)).To(Succeed())
+			rows, err := sqlDB.Query(
+				"SELECT id, release_group FROM media_files ORDER BY id")
+			Expect(err).NotTo(HaveOccurred())
+			defer rows.Close()
+			got := map[int]string{}
+			for rows.Next() {
+				var id int
+				var group string
+				Expect(rows.Scan(&id, &group)).To(Succeed())
+				got[id] = group
+			}
+			Expect(rows.Err()).NotTo(HaveOccurred())
+			Expect(got).To(Equal(map[int]string{
+				1: "", 2: "GRP", 3: "", 4: "", 5: "GRP", 6: "",
+			}))
+		})
+})
+
+const mediaEventHistoryRootsVersion = 20261208134035
+
+var _ = Describe(
+	"media event history roots backfill",
+	Label("integration", "db"),
+	func() {
+		var sqlDB *sql.DB
+		var m *migrate.Migrate
+
+		exec := func(query string, args ...any) {
+			GinkgoHelper()
+			_, err := sqlDB.Exec(query, args...)
+			Expect(err).NotTo(HaveOccurred())
+		}
+
+		BeforeEach(func() {
+			var err error
+			sqlDB, err = sql.Open(
+				"sqlite",
+				"file:"+filepath.Join(GinkgoT().TempDir(), "roots.db"),
+			)
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() { Expect(sqlDB.Close()).To(Succeed()) })
+
+			src, err := iofs.New(migrationsFS, "migrations")
+			Expect(err).NotTo(HaveOccurred())
+			previous, err := src.Prev(mediaEventHistoryRootsVersion)
+			Expect(err).NotTo(HaveOccurred())
+			drv, err := sqlite.WithInstance(sqlDB, &sqlite.Config{})
+			Expect(err).NotTo(HaveOccurred())
+			m, err = migrate.NewWithInstance("iofs", src, "sqlite", drv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(m.Migrate(previous)).To(Succeed())
+
+			exec(
+				`INSERT INTO tv_shows (id, create_time, update_time, title, year, tvdb_id)
+		  VALUES (7, datetime('now'), datetime('now'), 'Show', 2020, 22)`,
+			)
+			exec(
+				`INSERT INTO seasons (id, create_time, update_time, number, tv_show_seasons)
+		  VALUES (1, datetime('now'), datetime('now'), 1, 7)`,
+			)
+			exec(
+				`INSERT INTO episodes (id, create_time, update_time, number, season_episodes)
+		  VALUES (3, datetime('now'), datetime('now'), 1, 1)`,
+			)
+			exec(
+				`INSERT INTO book_series (id, create_time, update_time, hardcover_id, title)
+		  VALUES (9, datetime('now'), datetime('now'), 90, 'Series')`,
+			)
+			exec(
+				`INSERT INTO books (id, create_time, update_time, hardcover_id, title,
+		  book_series_volumes)
+		  VALUES (4, datetime('now'), datetime('now'), 40, 'Volume', 9),
+		         (5, datetime('now'), datetime('now'), 50, 'Alone', NULL)`,
+			)
+			event := func(id int, owner string, ownerID int) {
+				GinkgoHelper()
+				exec(
+					`INSERT INTO media_events (id, create_time, update_time, type, `+owner+`)
+			  VALUES (?, datetime('now'), datetime('now'), 'imported', ?)`,
+					id,
+					ownerID,
+				)
+			}
+			event(1, "tv_show_events", 7)
+			event(2, "episode_events", 3)
+			event(3, "book_series_events", 9)
+			event(4, "book_events", 4)
+			event(5, "book_events", 5)
+		})
+
+		It(
+			"names the show and the book series each existing row belongs to",
+			func() {
+				Expect(m.Migrate(mediaEventHistoryRootsVersion)).To(Succeed())
+				rows, err := sqlDB.Query(`SELECT id, series_root, book_series_root
+		  FROM media_events ORDER BY id`)
+				Expect(err).NotTo(HaveOccurred())
+				defer rows.Close()
+				type roots struct{ series, bookSeries sql.NullInt64 }
+				got := map[int]roots{}
+				for rows.Next() {
+					var id int
+					var r roots
+					Expect(rows.Scan(&id, &r.series, &r.bookSeries)).To(Succeed())
+					got[id] = r
+				}
+				Expect(rows.Err()).NotTo(HaveOccurred())
+				some := func(v int64) sql.NullInt64 { return sql.NullInt64{Int64: v, Valid: true} }
+				Expect(got).To(Equal(map[int]roots{
+					1: {series: some(7)},
+					2: {series: some(7)},
+					3: {bookSeries: some(9)},
+					4: {bookSeries: some(9)},
+					5: {},
+				}))
+			},
+		)
+	},
+)
+
+// blocklistEntriesVersion dates the entries of a blocklist that kept neither
+// when nor why, from what their records say.
+const blocklistEntriesVersion = 20261224212736
+
+var _ = Describe("blocklist entries backfill", Label("integration", "db"), func() {
+	It("dates and names the entries that exist, and only them", func() {
+		sqlDB, err := sql.Open(
+			"sqlite",
+			"file:"+filepath.Join(GinkgoT().TempDir(), "blocklist.db"),
+		)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { Expect(sqlDB.Close()).To(Succeed()) })
+		src, err := iofs.New(migrationsFS, "migrations")
+		Expect(err).NotTo(HaveOccurred())
+		previous, err := src.Prev(blocklistEntriesVersion)
+		Expect(err).NotTo(HaveOccurred())
+		drv, err := sqlite.WithInstance(sqlDB, &sqlite.Config{})
+		Expect(err).NotTo(HaveOccurred())
+		m, err := migrate.NewWithInstance("iofs", src, "sqlite", drv)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(m.Migrate(previous)).To(Succeed())
+
+		for id, r := range map[int]struct {
+			rejected bool
+			reason   string
+		}{
+			1: {true, "rejected by user (re-grab)"},
+			2: {true, "removed and blocklisted by hand"},
+			3: {true, "release is a disc image with a CUE sheet; splitting it"},
+			4: {false, "rejected by user"},
+		} {
+			_, err := sqlDB.Exec(
+				"INSERT INTO download_records (id, create_time, update_time, title,"+
+					" status, rejected, failure_reason, save_path)"+
+					" VALUES (?, '2026-11-01', '2026-11-02 10:00:00', 'T',"+
+					" 'failed', ?, ?, '/dl/T')",
+				id, r.rejected, r.reason,
+			)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		Expect(m.Migrate(blocklistEntriesVersion)).To(Succeed())
+
+		type entry struct{ At, Reason, Path sql.NullString }
+		read := func(id int) (e entry) {
+			GinkgoHelper()
+			Expect(sqlDB.QueryRow(
+				"SELECT CAST(rejected_at AS TEXT), rejected_reason, save_path"+
+					" FROM download_records WHERE id = ?", id,
+			).Scan(&e.At, &e.Reason, &e.Path)).To(Succeed())
+			return e
+		}
+		for id, want := range map[int]string{1: "held", 2: "by_hand", 3: "unusable"} {
+			Expect(read(id)).To(Equal(entry{
+				At:     sql.NullString{String: "2026-11-02 10:00:00", Valid: true},
+				Reason: sql.NullString{String: want, Valid: true},
+			}))
+		}
+		Expect(read(4)).To(Equal(entry{
+			Path: sql.NullString{String: "/dl/T", Valid: true},
+		}))
+
+		By("not offering their files once allowed again, on the current schema")
+		Expect(m.Up()).To(Succeed())
+		client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.SQLite, sqlDB)))
+		store := New(client)
+		ctx := context.Background()
+		m1 := client.Movie.Create().SetTitle("The Glass Harbour").
+			SetOriginalTitle("The Glass Harbour").SetYear(2025).SetTmdbID(1).
+			SaveX(ctx)
+		for id := uint32(1); id <= 3; id++ {
+			client.DownloadRecord.UpdateOneID(id).SetMovie(m1).ExecX(ctx)
+			Expect(store.UnblockDownloadRecord(ctx, id)).To(Succeed())
+			rec := client.DownloadRecord.GetX(ctx, id)
+			Expect(rec.Rejected).To(BeFalse())
+			Expect(rec.SavePath).To(BeEmpty())
+		}
 	})
 })

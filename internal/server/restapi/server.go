@@ -47,6 +47,7 @@ type Server struct {
 	metadata        metadata.Provider
 	indexers        indexer.Manager
 	downloads       download.Downloader
+	replacer        DownloadReplacer
 	mediaServers    mediaserver.Manager
 	extensions      *extension.Manager
 	refreshStatus   mediaserver.RefreshStatuses
@@ -70,6 +71,7 @@ type Server struct {
 	hygiene         *hygiene.Service
 	importer        importer.Enqueuer
 	trackPlans      importer.TrackPlanner
+	reverifier      importer.Reverifier
 	store           db.Store
 	ent             *ent.Client
 	publicURL       string
@@ -85,6 +87,11 @@ type Server struct {
 // authRejecter is a provider that can report its credentials being refused.
 type authRejecter interface{ AuthRejected() bool }
 
+// DownloadReplacer replaces a download with another release of its title.
+type DownloadReplacer interface {
+	Replace(ctx context.Context, id uint32) (*ent.DownloadRecord, error)
+}
+
 // Deps is the dependency set required by restapi handlers.
 type Deps struct {
 	Auth         auth.Manager
@@ -92,6 +99,7 @@ type Deps struct {
 	Metadata     metadata.Provider
 	Indexers     indexer.Manager
 	Downloads    download.Downloader
+	Replacer     DownloadReplacer
 	MediaServers mediaserver.Manager
 	Extensions   *extension.Manager
 	// RefreshStatus feeds each media server's last_refresh; nil leaves it
@@ -117,6 +125,7 @@ type Deps struct {
 	Hygiene         *hygiene.Service
 	Importer        importer.Enqueuer
 	TrackPlans      importer.TrackPlanner
+	Reverifier      importer.Reverifier
 	Store           db.Store
 	Ent             *ent.Client
 	PublicURL       string
@@ -133,6 +142,7 @@ func New(d Deps) *Server {
 		metadata:        d.Metadata,
 		indexers:        d.Indexers,
 		downloads:       d.Downloads,
+		replacer:        d.Replacer,
 		mediaServers:    d.MediaServers,
 		extensions:      d.Extensions,
 		refreshStatus:   d.RefreshStatus,
@@ -156,6 +166,7 @@ func New(d Deps) *Server {
 		hygiene:         d.Hygiene,
 		importer:        d.Importer,
 		trackPlans:      d.TrackPlans,
+		reverifier:      d.Reverifier,
 		store:           d.Store,
 		ent:             d.Ent,
 		publicURL:       d.PublicURL,

@@ -189,7 +189,13 @@ func (s *TVFeedScanner) processItems(
 			continue
 		}
 		parsed := library.Parse(item.Title)
-		id, ok := pass.names.resolve(releaseShowKey(parsed), parsed.Year)
+		// An episode title or a daily air date must not disambiguate two
+		// same-name shows as if it named their premiere year.
+		year := parsed.TitleYear
+		if parsed.Specials || parsed.TitledSpecial || parsed.AirDate != nil {
+			year = 0
+		}
+		id, ok := pass.names.resolve(releaseShowKey(parsed), year)
 		if !ok {
 			continue
 		}
@@ -197,7 +203,10 @@ func (s *TVFeedScanner) processItems(
 		// Both indexes hold the same row for a show with wanted *and* on-disk
 		// episodes, so the profile is one lookup either way.
 		show := indexedShow(ws, us)
-		if show == nil {
+		if show == nil || library.OtherSeriesYear(item.Title, show) != 0 ||
+			!indexer.MatchesProviderIDs(item, indexer.SearchParams{
+				TVDBID: show.TvdbID, IMDbID: show.ImdbID,
+			}) {
 			continue
 		}
 		// Both branches below grab for this show, wanted and upgrade alike.
@@ -339,7 +348,10 @@ func (s *TVFeedScanner) grabPack(
 	for i, e := range wanted {
 		wantedIDs[i] = e.ID
 	}
-	rec, err := s.downloads.GrabEpisode(ctx, item, wanted[0].ID, wantedIDs)
+	rec, err := s.downloads.GrabEpisode(
+		download.Scoped(ctx, downloadrecord.ScopeSeason),
+		item, wanted[0].ID, wantedIDs,
+	)
 	if err != nil {
 		slog.WarnContext(ctx, "tv feed-scan: season-pack grab failed",
 			"show", ws.show.Title, "season", season,
@@ -418,7 +430,13 @@ func (s *TVFeedScanner) grabUpgrade(
 	for i, e := range selected {
 		selectedIDs[i] = e.ID
 	}
-	rec, err := s.downloads.GrabEpisode(ctx, item, selected[0].ID, selectedIDs)
+	scope := downloadrecord.ScopeEpisode
+	if parsed.SeasonPack {
+		scope = downloadrecord.ScopeSeason
+	}
+	rec, err := s.downloads.GrabEpisode(
+		download.Scoped(ctx, scope), item, selected[0].ID, selectedIDs,
+	)
 	if err != nil {
 		slog.WarnContext(ctx, "tv feed-scan: upgrade grab failed",
 			"show", us.show.Title, "release", item.Title, "error", err)
@@ -468,7 +486,7 @@ func (s *TVFeedScanner) grabOne(
 	item indexer.SearchResult,
 ) bool {
 	if _, err := s.downloads.GrabEpisode(
-		ctx,
+		download.Scoped(ctx, downloadrecord.ScopeEpisode),
 		item,
 		e.ID,
 		[]uint32{e.ID},

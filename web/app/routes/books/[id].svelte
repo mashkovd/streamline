@@ -1,12 +1,15 @@
 <script lang="ts">
 	import ChangeBanners from "@components/changes/ChangeBanners.svelte";
-	import Button from "@components/shared/Button.svelte";
 	import { tick } from "svelte";
 	import { oneOf, param, setParam, syncRouteQuery } from "@lib/url-state.svelte";
 	import { createQuery } from "@tanstack/svelte-query";
-	import { LoaderCircle, Radar, Search, Send, Upload } from "@lucide/svelte";
+	import { Send, Upload } from "@lucide/svelte";
+	import { createAutoSearch } from "@lib/auto-search.svelte";
+	import PhoneActionBar from "@components/shared/PhoneActionBar.svelte";
+	import SearchButtons from "@components/shared/SearchButtons.svelte";
+	import SearchOutcome from "@components/shared/SearchOutcome.svelte";
 	import { api, errorText } from "@lib/api";
-	import { BOOKS, createAction, monitorToast, searchFailed, updateFailed } from "@lib/actions";
+	import { BOOKS, createAction, monitorToast, updateFailed } from "@lib/actions";
 	import { auth } from "@lib/auth.svelte";
 	import { twMerge } from "tailwind-merge";
 	import { formatBytes } from "@lib/format";
@@ -28,7 +31,10 @@
 	import LibraryActions from "@components/shared/LibraryActions.svelte";
 	import PeopleGrid from "@components/shared/PeopleGrid.svelte";
 	import InfoCard, { type InfoRow } from "@components/shared/InfoCard.svelte";
-	import DetailHistory from "@components/shared/DetailHistory.svelte";
+	import DetailHistory, {
+		HISTORY_KINDS,
+		type HistoryKind,
+	} from "@components/shared/DetailHistory.svelte";
 	import { swipeTabs } from "@lib/swipe-tabs";
 	import {
 		bookPeople,
@@ -46,6 +52,7 @@
 		type Edition,
 	} from "@lib/music-books";
 	import { m as i18n } from "@lib/paraglide/messages.js";
+	import { documentTitle } from "@lib/page-title.svelte";
 
 	let id = $state("");
 	const TABS = ["overview", "history"] as const;
@@ -53,15 +60,19 @@
 	let tabTrack = $state<HTMLElement | null>(null);
 	// The route component is reused from book to book; a volume link followed
 	// from one book's history opens the next on the tab its URL names.
+	let historyKind = $state<HistoryKind>("all");
+
 	syncRouteQuery(
 		/^\/books\/\d+$/,
 		(p, path) => {
 			id = path.slice("/books/".length);
 			tab = oneOf(param(p, "tab"), TABS, "overview");
+			historyKind = oneOf(param(p, "events"), HISTORY_KINDS, "all");
 		},
 		() => {
 			const p = new URLSearchParams();
 			setParam(p, "tab", tab, "overview");
+			if (tab === "history") setParam(p, "events", historyKind, "all");
 			return p;
 		},
 	);
@@ -72,13 +83,20 @@
 		enabled: !!id,
 	}));
 	let book = $derived(bookQuery.data);
+	$effect(() => documentTitle.claim(`/books/${id}`, [book?.title]));
 	let canEdit = $derived(auth.canAddDirectly);
 	let filter = $state<"all" | BookFormat>("all");
 	let editionsEl = $state<HTMLElement | null>(null);
 	let pending = $state<Edition | null>(null);
 	let manualOpen = $state(false);
+	// The format the manual search is for: one when a format card opened it,
+	// none when the page's own button did, which searches both.
+	let manualKind = $state<BookFormat | undefined>(undefined);
+	function openManual(f?: BookFormat) {
+		manualKind = f;
+		manualOpen = true;
+	}
 	let uploadOpen = $state(false);
-	let downloading = $derived(!!book?.formats.some((f) => f.state === "downloading"));
 
 	const editionOf = (eid: number | null | undefined) => book?.editions.find((e) => e.id === eid);
 	let slots = $derived(book ? (["ebook", "audiobook"] as BookFormat[]).map((f) => book.formats.find((s) => s.format === f)).filter((s) => !!s) : []);
@@ -119,25 +137,26 @@
 	}
 	// One format, or every monitored one at once: the book's counterpart to a
 	// movie's automatic search.
-	const searchNow = createAction<BookFormat | undefined>(() => ({
-		run: (f) => api(`/books/${id}/search-now${f ? `?kind=${f}` : ""}`, { method: "POST" }),
-		refresh: [],
-		failed: searchFailed,
-		succeeded: (f) =>
-			!book
-				? undefined
-				: f
-					? i18n.books_search_started({ title: book.title, format: formatLabel(f).toLowerCase() })
-					: i18n.books_search_all_started({ title: book.title }),
-	}));
+	const autoSearch = createAutoSearch();
+	const searchKey = (f?: BookFormat) => `book:${id}:${f ?? "all"}`;
+	const searchOf = (f?: BookFormat) => autoSearch.state(searchKey(f));
+	const searchNow = (f?: BookFormat) =>
+		void autoSearch.run(searchKey(f), {
+			path: `/books/${id}/search-now${f ? `?kind=${f}` : ""}`,
+			owner: `book_id=${id}`,
+			match: (e) => !f || e.payload?.book_kind === f,
+			refresh: BOOKS,
+		});
+	let search = $derived(searchOf());
+	let wanted = $derived(!!book?.formats.some((f) => f.state === "wanted"));
 	const send = createAction(() => ({
 		run: () => api(`/books/${id}/send`, { method: "POST" }),
 		refresh: [],
 		failed: () => i18n.common_update_failed(),
 		succeeded: () => i18n.books_send_sent({ email: auth.user?.device_email ?? "" }),
 	}));
-	const search = (f: BookFormat) => searchNow.mutate(f);
-	const searchAll = () => searchNow.mutate(undefined);
+	const searchAll = () => searchNow();
+	const openManualAll = () => openManual();
 	async function changeEdition(f: BookFormat) {
 		filter = f;
 		await tick();
@@ -281,31 +300,15 @@
 						<MonitorSelect value={book.monitor} options={MONITOR} onChange={(v) => setMonitor.mutate(v)} label={i18n.action_monitor()} class="flex-1 md:flex-none" />
 						<MonitorToggle monitored={book.monitor !== "none"} onToggle={toggleMonitor} pending={setMonitor.isPending} />
 						<span class="hidden h-0 basis-full md:block" aria-hidden="true"></span>
-						<Button
-							class="hidden h-11 md:inline-flex"
-							type="button"
-							onclick={searchAll}
-							disabled={book.monitor === "none"}
-						>
-							<Radar size={16} aria-hidden="true" />
-							{i18n.books_search_now()}
-						</Button>
-						<button
-							type="button"
-							onclick={() => (manualOpen = true)}
-							aria-label={i18n.action_manual_search()}
-							title={i18n.action_manual_search()}
-							class="hidden h-11 min-w-11 items-center justify-center gap-2 rounded-lg border border-border-strong bg-white/[0.08] px-3 text-[14px] font-medium text-fg backdrop-blur-sm transition hover:bg-white/[0.14] md:inline-flex @min-[640px]:px-4"
-						>
-							<Search size={16} aria-hidden="true" />
-							<span class="hidden @min-[640px]:inline">{i18n.action_manual_search()}</span>
-						</button>
+						<span class="hidden md:contents">
+							<SearchButtons onAuto={wanted ? searchAll : undefined} {search} onManual={openManualAll} />
+						</span>
 						<button
 							type="button"
 							onclick={() => (uploadOpen = true)}
 							aria-label={i18n.upload_button()}
 							title={i18n.upload_button()}
-							class="inline-flex h-11 min-w-11 items-center justify-center gap-2 rounded-lg border border-border-strong bg-white/[0.08] px-3 text-[14px] font-medium text-fg backdrop-blur-sm transition hover:bg-white/[0.14] @min-[640px]:px-4"
+							class="inline-flex h-11 min-w-11 items-center justify-center gap-2 rounded-md border border-border-strong bg-white/[0.08] px-3 text-[14px] font-medium text-fg backdrop-blur-sm transition hover:bg-white/[0.14] @min-[640px]:px-4"
 						>
 							<Upload size={16} aria-hidden="true" />
 							<span class="hidden @min-[640px]:inline">{i18n.upload_button()}</span>
@@ -323,6 +326,7 @@
 							canRemove={!book.series}
 						/>
 					</div>
+					<SearchOutcome {search} onRetry={searchAll} onManual={openManualAll} class="mt-3 hidden md:flex" />
 				</div>
 			{/if}
 		{/snippet}
@@ -360,7 +364,7 @@
 	<div use:swipeTabs={{ keys: TABS, current: tab, onChange: (k) => (tab = k), track: tabTrack }} class="min-h-[60dvh]">
 	{#if tab === "history"}
 		<div class={twMerge("w-full px-4 py-6 md:px-8", canEdit && "pb-24 md:pb-6")}>
-			<DetailHistory bookId={book.id} />
+			<DetailHistory bookId={book.id} bind:kind={historyKind} />
 		</div>
 	{:else}
 	<div class={twMerge("w-full px-4 pt-6 md:px-8 md:pb-8", canEdit ? "pb-24" : "pb-8")}>
@@ -374,7 +378,9 @@
 					preferred={book.preferred_language}
 					noLocal={!!edition && edition.language !== book.preferred_language && !hasLocalEdition(book, slot.format)}
 					{canEdit}
-					onSearch={() => search(slot.format)}
+					search={searchOf(slot.format)}
+					onSearchNow={() => searchNow(slot.format)}
+					onManualSearch={() => openManual(slot.format)}
 					onChangeEdition={() => changeEdition(slot.format)}
 					onMonitor={() => monitorFormat(slot.format)}
 				/>
@@ -419,33 +425,12 @@
 	</div>
 
 	{#if canEdit}
-		<fieldset
-			class="min-w-0 fixed inset-x-0 bottom-[calc(env(safe-area-inset-bottom)+3.5rem)] z-30 flex items-center gap-2 border-t border-border bg-bg-elevated/95 px-3 pb-4 pt-2.5 backdrop-blur-md md:hidden"
-			aria-label={i18n.books_actions()}
-		>
-			<button
-				type="button"
-				onclick={searchAll}
-				disabled={book.monitor === "none"}
-				class="inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-2 rounded-lg bg-accent text-[14px] font-semibold text-fg-on-accent disabled:opacity-50"
-			>
-				<Radar size={16} aria-hidden="true" />
-				{i18n.books_search_now()}
-			</button>
-			<button
-				type="button"
-				onclick={() => (manualOpen = true)}
-				aria-label={i18n.action_manual_search()}
-				title={i18n.action_manual_search()}
-				class="grid h-11 w-11 shrink-0 place-items-center rounded-lg border border-border-strong bg-bg-elevated text-fg-muted transition active:bg-surface"
-			>
-				{#if downloading}
-					<LoaderCircle size={18} class="animate-spin" aria-hidden="true" />
-				{:else}
-					<Search size={18} aria-hidden="true" />
-				{/if}
-			</button>
-		</fieldset>
+		<PhoneActionBar label={i18n.books_actions()}>
+			{#snippet above()}
+				<SearchOutcome {search} onRetry={searchAll} onManual={openManualAll} onDismiss={() => autoSearch.dismiss(searchKey())} />
+			{/snippet}
+			<SearchButtons bar onAuto={wanted ? searchAll : undefined} {search} onManual={openManualAll} />
+		</PhoneActionBar>
 	{/if}
 
 	{#if canEdit && uploadOpen}
@@ -458,12 +443,17 @@
 		/>
 	{/if}
 
-	<Modal open={manualOpen} title={i18n.manual_search_scope({ scope: book.title })} size="4xl" onClose={() => (manualOpen = false)}>
+	<Modal
+		open={manualOpen}
+		title={i18n.manual_search_scope({ scope: manualKind ? `${book.title} · ${formatLabel(manualKind)}` : book.title })}
+		size="4xl"
+		onClose={() => (manualOpen = false)}
+	>
 		<ReleasesTable
-			searchPath={`/books/${book.id}/search`}
+			searchPath={`/books/${book.id}/search${manualKind ? `?kind=${manualKind}` : ""}`}
 			grabPath={`/books/${book.id}/grab`}
-			queryKey={["releases", "book", book.id]}
-			existingCount={book.formats.filter((f) => !!f.file).length}
+			queryKey={["releases", "book", book.id, manualKind ?? "all"]}
+			existingCount={book.formats.filter((f) => !!f.file && (!manualKind || f.format === manualKind)).length}
 			enabled={manualOpen}
 			onGrabbed={() => (manualOpen = false)}
 			media="books"

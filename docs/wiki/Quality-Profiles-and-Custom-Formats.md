@@ -240,7 +240,7 @@ For one release against one profile:
 
 Two idioms fall out of this:
 
-- **"Never grab this"** is a very negative score (`-1000`) on a custom format like the `scene-junk` example above, combined with `min_score: 0` — there's no separate blocklist feature, the arithmetic *is* the blocklist.
+- **"Never grab this"** is a very negative score (`-1000`) on a custom format like the `scene-junk` example above, combined with `min_score: 0` — the arithmetic is the rule. To refuse one particular release for one title, [block it](Activity-and-Calendar#blocked-releases) instead.
 - **`upgrade_until_score` is "the score I'd be happy to stop at"**, not a target to aim for. `0` means no cap — any strictly higher-scoring release keeps upgrading. A cap nothing can reach just means upgrades never turn off for that profile; see [Upgrades](#upgrades).
 
 **Selection**, among the releases that pass both checks: highest total score wins. Ties are broken by seeders. An automatic pick also passes over a release that names another title, one its indexer reports with [zero seeders](Adding-Movies-and-TV#how-automatic-grabbing-works), and one you rejected before; if the best release can't be grabbed, it tries the next one.
@@ -384,7 +384,7 @@ Applying one never saves — it fills the form and you edit from there, includin
 
 ### What a file can be scored on
 
-A file in the library is scored from the columns the importer stored — its release group, the source/resolution/codec parsed from the release name at import, and (once probed) its audio track count, audio languages and subtitle languages — with the probe winning wherever it has an answer. It is **not** scored by re-parsing its path: the renamer wrote that path from your naming template, and the default template keeps only the resolution, so the group and source are gone from it.
+A file in the library is scored from the columns the importer stored — its release group, the source/resolution/codec parsed from the release name at import, and (once probed) its audio track count, audio languages and subtitle languages — with the probe winning wherever it has an answer. It is **not** scored by re-parsing its path: the renamer wrote that path from your naming template, and the default template keeps only the resolution, so the group and source are gone from it. A hyphenated word of the title (`Half-Time`, `Savez-vous`) is never taken for a group: in a name written with spaces, a dash introduces one only after the resolution, source or codec, or after a closing bracket. A file adopted under a name your naming template wrote therefore records no group, and a `release_group` format is left out of its comparison rather than read as a miss.
 
 The exception is `release_title`. It matches the whole raw release name, and a file in your library no longer has one — so against a file this condition is treated as **unanswerable**, not as a miss.
 
@@ -429,7 +429,7 @@ Probing has to be on for any of this: with `ffmpeg.enabled: false` the stream co
 
 ## How score-then-select picks
 
-Three consequences of score-then-select, worth checking against profiles written for "first release that passes":
+Three consequences of score-then-select, worth checking against profiles written before 3.0.0 ([Upgrading](Upgrading#release-selection-is-score-ranked-and-preferred_resolution-is-a-hard-ceiling)):
 
 1. **The pick is score-ranked, then seeders-ranked** — not whichever release the indexer listed first. A profile with an empty `formats` list is seeders-ranked.
 2. **A profile with `upgrade_allowed: false` and `min_resolution` below `preferred_resolution` grabs anywhere in that band.** "Upgrades off" means "accept the whole band, just don't replace a file already there", not "accept only exactly `preferred_resolution`".

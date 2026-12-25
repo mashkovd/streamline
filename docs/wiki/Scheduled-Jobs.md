@@ -41,6 +41,8 @@ Besides its interval, every job that is not paused runs once shortly after start
 | `purge-api-keys` | `1h` | — | Deletes API keys that expired more than a week ago | System job — not controllable |
 | `extension-cache-sweep` | `1h` | — | Deletes the oldest files of an extension's cache folder once it passes 1 GiB | System job — not controllable |
 | `purge-uploads` | `1h` | — | Removes upload staging folders nothing is receiving or waiting on (also once at boot); a held or failed upload keeps its folder | System job — not controllable |
+| `stalled-downloads` | `1m` | — | [Replaces stalled downloads](Activity-and-Calendar#stalled-downloads), at most one per run, when `download.stall_timeout` is set |
+| `title-removals` | `1m` | — | Deletes the files and torrents of titles you deleted with their files, when that could not be done right away (also once at boot). See [Renaming and deleting](Adding-Movies-and-TV#renaming-and-deleting) | System job — not controllable |
 
 ### RSS sync vs missing search
 
@@ -100,7 +102,21 @@ A manual run does the work the ticker would defer: the missing searches ignore `
 
 Intervals have a **10 second floor**, in the config file as through PATCH, and every job with a `schedules.*` key can be edited at runtime. Pause state is persisted to the database, so a paused job stays paused across restarts. Intervals are written to the config file, so a `read_only` instance refuses to change one; pause, resume and run work there.
 
-`purge-sessions`, `purge-api-keys`, `extension-cache-sweep` and `purge-uploads` are flagged `system: true` and reject PATCH, pause, resume and run.
+`purge-sessions`, `purge-api-keys`, `extension-cache-sweep`, `purge-uploads`, `stalled-downloads` and `title-removals` are flagged `system: true` and reject PATCH, pause, resume and run.
+
+### Jobs that run once
+
+A job flagged `once: true` is a one-time repair that an upgrade brings with it, for example correcting rows an earlier version wrote. It has no interval:
+
+- It runs at startup, ahead of every other job. The other jobs wait for it to end, then start as on any boot. Only the scheduled jobs wait: imports, transcodes, extensions and requests through the web UI or the API go on while it runs.
+- The web UI and the API stay available meanwhile. Run answers `409` with `code: scheduler_starting` on every job until the last once job has ended, and the Schedules page disables Run on every job while a once job is running. A pause, resume or interval change made meanwhile is kept and takes effect when the other jobs start.
+- It is listed with its status, duration and error like any job, and shows progress while it runs.
+- Once it has succeeded it does not run again, and it is gone from the list after the next restart. One whose last run failed, at startup or by hand, stays listed and runs again at the next startup.
+- It rejects PATCH, pause and resume. Run starts it again by hand.
+
+A once job can run more than once: a failed run by hand, a success that a shutdown kept from being saved, or two runs by hand at once (the second is recorded as `skipped`) makes it run again at the next startup. Each one must therefore be idempotent, repairing only what still needs it. A run by hand happens alongside the other jobs, once jobs included, so a once job must be safe there too, and must not rely on an earlier once job having succeeded.
+
+No two of them share a name. A prefix such as the day the job was written (`20261201-...`) tells them apart.
 
 ---
 
@@ -114,6 +130,7 @@ Each job reports:
 | `interval` | Current interval |
 | `paused` | Whether it's suspended |
 | `system` | Read-only system job |
+| `once` | Runs once at startup and has no interval; `interval` reads `0s` and `next_run_at` is absent |
 | `running` | Currently executing |
 | `status` | `never` \| `success` \| `error` \| `skipped` |
 | `last_started_at`, `last_finished_at` | Timestamps |

@@ -28,7 +28,6 @@ func copyFixture(name, dst string) {
 	raw, err := os.ReadFile(filepath.Join(audiotagsFixtures, name))
 	Expect(err).NotTo(HaveOccurred())
 	Expect(os.MkdirAll(filepath.Dir(dst), 0o755)).To(Succeed())
-	//nolint:gosec // dst is a spec-owned temp path
 	Expect(os.WriteFile(dst, raw, 0o600)).To(Succeed())
 }
 
@@ -115,7 +114,7 @@ var _ = Describe("StartScan kind dispatch", Label("unit", "bulkimport"), func() 
 	BeforeEach(func() {
 		ctx = context.Background()
 		store = dbmocks.NewMockStore(GinkgoT())
-		svc = NewService(
+		svc = stopAfterSpec(NewService(
 			store,
 			nil,
 			nil,
@@ -127,7 +126,7 @@ var _ = Describe("StartScan kind dispatch", Label("unit", "bulkimport"), func() 
 			nil,
 			nil,
 			nil,
-		)
+		))
 	})
 
 	It("rejects a kind with no runner before creating anything", func() {
@@ -195,7 +194,7 @@ var _ = Describe("Music scan", Label("integration", "bulkimport"), func() {
 		DeferCleanup(client.Close)
 		store = db.New(client)
 		mb = metamocks.NewMockMusicProvider(GinkgoT())
-		svc = NewService(
+		svc = stopAfterSpec(NewService(
 			store,
 			nil,
 			nil,
@@ -207,7 +206,7 @@ var _ = Describe("Music scan", Label("integration", "bulkimport"), func() {
 			nil,
 			nil,
 			nil,
-		)
+		))
 
 		copyFixture(
 			"tagged.mp3",

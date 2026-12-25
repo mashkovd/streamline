@@ -16,8 +16,8 @@ import (
 	"github.com/datahearth/streamline/ent/downloadrecord"
 	"github.com/datahearth/streamline/ent/mediaevent"
 	"github.com/datahearth/streamline/ent/metadatachange"
+	"github.com/datahearth/streamline/ent/track"
 	"github.com/datahearth/streamline/internal/config"
-	"github.com/datahearth/streamline/internal/db"
 	"github.com/datahearth/streamline/internal/events"
 	"github.com/datahearth/streamline/internal/indexer"
 	"github.com/datahearth/streamline/internal/metadata"
@@ -499,6 +499,54 @@ var _ = Describe("Music service", Label("unit", "integration", "music"), func() 
 		})
 	})
 
+	Describe("SetTrackMonitored", func() {
+		It("cuts the track and records the change against its album", func() {
+			events.Register(e.client)
+			_, albums := e.seedArtist("Nirvana", albumSeed{
+				mbid: "rg-1", title: "Nevermind", monitored: true,
+				tracks: []string{"Breed", "Polly"},
+			})
+			polly := e.client.Track.Query().
+				Where(track.TitleEQ("Polly")).OnlyX(e.ctx)
+
+			Expect(e.svc.SetTrackMonitored(e.ctx, polly.ID, false)).To(Succeed())
+
+			Expect(e.client.Track.GetX(e.ctx, polly.ID).Monitored).To(BeFalse())
+			rows := e.client.MediaEvent.Query().
+				Where(mediaevent.TypeEQ(mediaevent.TypeMonitoringChanged)).
+				WithAlbum().AllX(e.ctx)
+			Expect(rows).To(HaveLen(1))
+			Expect(rows[0].Edges.Album.ID).To(Equal(albums[0].ID))
+			Expect(rows[0].Payload).To(And(
+				HaveKeyWithValue("monitored", false),
+				HaveKeyWithValue("track", "Polly"),
+			))
+		})
+
+		It("records nothing when cutting a track of an unmonitored album", func() {
+			events.Register(e.client)
+			e.seedArtist("Nirvana", albumSeed{
+				mbid: "rg-1", title: "Nevermind",
+				tracks: []string{"Breed", "Polly"},
+			})
+			polly := e.client.Track.Query().
+				Where(track.TitleEQ("Polly")).OnlyX(e.ctx)
+
+			Expect(e.svc.SetTrackMonitored(e.ctx, polly.ID, false)).To(Succeed())
+
+			Expect(e.client.Track.GetX(e.ctx, polly.ID).Monitored).To(BeTrue())
+			Expect(e.client.MediaEvent.Query().
+				Where(mediaevent.TypeEQ(mediaevent.TypeMonitoringChanged)).
+				CountX(e.ctx)).To(BeZero())
+		})
+
+		It("maps a missing track to ErrTrackNotFound", func() {
+			Expect(
+				e.svc.SetTrackMonitored(e.ctx, 999, true),
+			).To(MatchError(ErrTrackNotFound))
+		})
+	})
+
 	Describe("Delete", func() {
 		seedFile := func(albums []*ent.Album) string {
 			GinkgoHelper()
@@ -539,6 +587,21 @@ var _ = Describe("Music service", Label("unit", "integration", "music"), func() 
 
 			Expect(e.svc.Delete(e.ctx, a.ID, true)).To(Succeed())
 			Expect(f).NotTo(BeAnExistingFile())
+		})
+
+		It("goes through when the caller hangs up in the middle", func() {
+			a, albums := e.seedArtist("Nirvana",
+				albumSeed{mbid: "rg-1", title: "Nevermind", tracks: []string{"A"}})
+			f := seedFile(albums)
+			e.posters.EXPECT().
+				Remove(mock.Anything, mock.Anything).
+				Return(nil).
+				Twice()
+
+			Expect(e.svc.Delete(e.hangUpAtDelete(), a.ID, true)).To(Succeed())
+			Expect(f).NotTo(BeAnExistingFile())
+			Expect(e.client.Artist.Query().Count(e.ctx)).To(BeZero())
+			Expect(e.client.MediaFile.Query().Count(e.ctx)).To(BeZero())
 		})
 
 		It(
@@ -602,7 +665,7 @@ var _ = Describe("Music service", Label("unit", "integration", "music"), func() 
 				SetStatus(downloadrecord.StatusCompleted).SaveX(e.ctx)
 		}
 
-		It("hands the artist's torrents over for removal with the files", func() {
+		It("owes the clients the artist's torrents with the files", func() {
 			a, albums := e.seedArtist("Nirvana",
 				albumSeed{mbid: "rg-1", title: "Nevermind", tracks: []string{"A"}})
 			rec := record(albums[0].ID, "H1")
@@ -615,10 +678,7 @@ var _ = Describe("Music service", Label("unit", "integration", "music"), func() 
 
 			Expect(e.svc.Delete(e.ctx, a.ID, true)).To(Succeed())
 
-			Expect(e.torrents).To(ConsistOf(
-				db.TorrentRef{Client: "qb", Hash: "H1"},
-				db.TorrentRef{Client: "qb", Hash: "H2"},
-			))
+			Expect(e.owedTorrents()).To(ConsistOf("qb/H1", "qb/H2"))
 			// The records outlive the artist: the import stays in the
 			// history, the download nobody waits for is dismissed.
 			Expect(e.client.DownloadRecord.GetX(e.ctx, rec.ID).Status).
@@ -636,7 +696,7 @@ var _ = Describe("Music service", Label("unit", "integration", "music"), func() 
 
 			Expect(e.svc.Delete(e.ctx, a.ID, false)).To(Succeed())
 
-			Expect(e.torrents).To(BeEmpty())
+			Expect(e.owedTorrents()).To(BeEmpty())
 			Expect(e.client.DownloadRecord.GetX(e.ctx, rec.ID).Status).
 				To(Equal(downloadrecord.StatusCompleted))
 		})

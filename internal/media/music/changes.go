@@ -4,14 +4,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/datahearth/streamline/ent"
+	"github.com/datahearth/streamline/ent/album"
 	"github.com/datahearth/streamline/ent/metadatachange"
+	"github.com/datahearth/streamline/internal/config"
 	"github.com/datahearth/streamline/internal/db"
+	"github.com/datahearth/streamline/internal/library"
+	"github.com/datahearth/streamline/internal/mediaserver"
 	"github.com/datahearth/streamline/internal/metadata"
+	"github.com/datahearth/streamline/internal/otelx"
 )
 
 var albumKinds = []metadatachange.Kind{
@@ -94,6 +104,127 @@ func cmpOr(a, b string) string {
 	return b
 }
 
+// reportAlbumMerged records that MusicBrainz files the album under another
+// release group, naming the library's own album for it when there is one.
+func (s *Service) reportAlbumMerged(
+	ctx context.Context,
+	a *ent.Album,
+	mbid, title string,
+) error {
+	owner := albumOwner(a.ID)
+	target := map[string]any{"mbid": mbid, "title": title}
+	other, err := s.db.FindAlbumByMBID(ctx, mbid)
+	if err != nil {
+		return err
+	}
+	if other != nil {
+		target["id"] = other.ID
+	}
+	if err := s.db.ClearChange(
+		ctx,
+		owner,
+		metadatachange.KindAlbumRemoved,
+	); err != nil {
+		return err
+	}
+	return s.db.ReportChange(
+		ctx,
+		owner,
+		metadatachange.KindAlbumMerged,
+		mbid,
+		map[string]any{"files": countFiles(a), "target": target},
+	)
+}
+
+// followMergedAlbum moves an album holding no files to the release group
+// MusicBrainz files it under. The library's unused stub for that group gives
+// way to it; when the library already uses that group's album, this one is
+// the duplicate and is removed with its pending changes, which reports gone.
+// An album with a download under way is left as it is.
+func (s *Service) followMergedAlbum(
+	ctx context.Context,
+	a *ent.Album,
+	mbid string,
+) (gone bool, _ error) {
+	if a.Status == album.StatusDownloading || a.Status == album.StatusPaused {
+		return false, nil
+	}
+	dropped, err := s.db.RepointAlbum(ctx, a.ID, mbid)
+	switch {
+	case errors.Is(err, db.ErrAlbumInUse):
+		if err := s.db.DeleteAlbum(ctx, a.ID, nil); err != nil {
+			return false, err
+		}
+		slog.InfoContext(ctx, "removed an album MusicBrainz merged into one in use",
+			"album.id", a.ID, "album.title", a.Title, "target.mbid", mbid)
+		return true, s.posters.Remove(coverKind, a.ID)
+	case err != nil:
+		return false, err
+	}
+	a.Mbid = mbid
+	if dropped != 0 {
+		return false, s.posters.Remove(coverKind, dropped)
+	}
+	return false, nil
+}
+
+// followMovedAlbum is followMergedAlbum for an album holding no files whose
+// release group answers not found: the release it follows names the group it
+// sits in now. A release that is gone too, or still names this group, leaves
+// the album as it is.
+func (s *Service) followMovedAlbum(
+	ctx context.Context,
+	a *ent.Album,
+) (gone bool, _ error) {
+	release := cmpOr(a.EditionMbid, a.ReleaseMbid)
+	if release == "" {
+		return false, nil
+	}
+	mbid, _, err := s.metadata.ReleaseGroupOf(ctx, release)
+	switch {
+	case errors.Is(err, metadata.ErrNotFound):
+		return false, nil
+	case err != nil:
+		return false, err
+	case mbid == "" || mbid == a.Mbid:
+		return false, nil
+	}
+	return s.followMergedAlbum(ctx, a, mbid)
+}
+
+// reportAlbumGone records an album holding files whose release group
+// MusicBrainz no longer answers for. A group can go without a merge: its
+// releases are moved to another group and the emptied one is removed, so the
+// release the album follows says where the album went. Only when that
+// release is gone too, or names no other group, is the album removed.
+func (s *Service) reportAlbumGone(ctx context.Context, a *ent.Album) error {
+	if followed := cmpOr(a.EditionMbid, a.ReleaseMbid); followed != "" {
+		mbid, title, err := s.metadata.ReleaseGroupOf(ctx, followed)
+		switch {
+		case errors.Is(err, metadata.ErrNotFound):
+		case err != nil:
+			return err
+		case mbid != "" && mbid != a.Mbid:
+			return s.reportAlbumMerged(ctx, a, mbid, title)
+		}
+	}
+	owner := albumOwner(a.ID)
+	if err := s.db.ClearChange(
+		ctx,
+		owner,
+		metadatachange.KindAlbumMerged,
+	); err != nil {
+		return err
+	}
+	return s.db.ReportChange(
+		ctx,
+		owner,
+		metadatachange.KindAlbumRemoved,
+		"",
+		map[string]any{"files": countFiles(a)},
+	)
+}
+
 // reviewAlbum checks a refreshed album that holds files against what it
 // follows, records what an admin has to decide, and reports whether the
 // fetched release data can be written over it.
@@ -102,25 +233,11 @@ func (s *Service) reviewAlbum(
 	a *ent.Album,
 	d *metadata.ReleaseGroupDetails,
 ) (bool, error) {
+	if d.MBID != "" && d.MBID != a.Mbid {
+		return false, s.reportAlbumMerged(ctx, a, d.MBID, d.Title)
+	}
 	owner := albumOwner(a.ID)
 	files := countFiles(a)
-	if d.MBID != "" && d.MBID != a.Mbid {
-		target := map[string]any{"mbid": d.MBID, "title": d.Title}
-		other, err := s.db.FindAlbumByMBID(ctx, d.MBID)
-		if err != nil {
-			return false, err
-		}
-		if other != nil {
-			target["id"] = other.ID
-		}
-		return false, s.db.ReportChange(
-			ctx,
-			owner,
-			metadatachange.KindAlbumMerged,
-			d.MBID,
-			map[string]any{"files": files, "target": target},
-		)
-	}
 	if err := s.db.ClearChange(
 		ctx,
 		owner,
@@ -279,13 +396,9 @@ func (s *Service) FollowChange(ctx context.Context, c *ent.MetadataChange) error
 	case metadatachange.KindEditionMerged:
 		return s.SetAlbumEdition(ctx, owner.ID, c.Fingerprint)
 	case metadatachange.KindTracksUnlisted:
-		var ids []uint32
-		for part := range strings.SplitSeq(c.Fingerprint, ",") {
-			id, err := strconv.ParseUint(part, 10, 32)
-			if err != nil {
-				return err
-			}
-			ids = append(ids, uint32(id))
+		ids, err := unlistedTrackIDs(c)
+		if err != nil {
+			return err
 		}
 		if err := s.db.DeleteAlbumTracks(ctx, owner.ID, ids); err != nil {
 			return err
@@ -327,4 +440,99 @@ func (s *Service) FollowChange(ctx context.Context, c *ent.MetadataChange) error
 		return err
 	}
 	return db.ErrNotFollowable
+}
+
+// ErrDeleteFilesUnsupported is a follow asked to delete files for a change
+// that leaves none behind: only tracks_unlisted does.
+var ErrDeleteFilesUnsupported = errors.New(
+	"only a tracks_unlisted change has files to delete",
+)
+
+// unlistedTrackIDs reads the track ids a tracks_unlisted change names.
+func unlistedTrackIDs(c *ent.MetadataChange) ([]uint32, error) {
+	var ids []uint32
+	for part := range strings.SplitSeq(c.Fingerprint, ",") {
+		id, err := strconv.ParseUint(part, 10, 32)
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, uint32(id))
+	}
+	return ids, nil
+}
+
+// FollowUnlistedDeletingFiles follows a tracks_unlisted change as
+// FollowChange does and removes the tracks' files from disk first, where
+// FollowChange leaves them there untracked. Every path is checked against the
+// music root before anything is deleted (ErrOutsideRoot, nothing touched),
+// and it holds the album's file lock, so no tag write renames a copy back over
+// a deleted file. The album's status stays as it is: the tracks are ones the
+// edition no longer lists, so the album lacks nothing more without them,
+// where DeleteTrackFile would send it back to wanted and to the searches.
+func (s *Service) FollowUnlistedDeletingFiles(
+	ctx context.Context,
+	c *ent.MetadataChange,
+) error {
+	owner := db.ChangeOwnerOf(c)
+	ctx, span := tracer.Start(ctx, "music.follow_unlisted_deleting_files",
+		trace.WithAttributes(attribute.Int64("album.id", int64(owner.ID))))
+	defer span.End()
+
+	if c.Kind != metadatachange.KindTracksUnlisted ||
+		owner.Type != db.ChangeOwnerAlbum {
+		return otelx.RecordSpanError(span, ErrDeleteFilesUnsupported)
+	}
+	ids, err := unlistedTrackIDs(c)
+	if err != nil {
+		return otelx.RecordSpanError(span, err)
+	}
+	defer library.LockAlbumFiles(owner.ID)()
+
+	root := config.Get().Library.MusicPath
+	var files []*ent.MediaFile
+	for _, id := range ids {
+		t, err := s.db.FindTrackByID(ctx, id)
+		if ent.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return otelx.RecordSpanError(span, err)
+		}
+		if t.Edges.Album == nil || t.Edges.Album.ID != owner.ID {
+			continue
+		}
+		for _, f := range t.Edges.MediaFiles {
+			if !library.PathUnderRoot(f.Path, root) {
+				return otelx.RecordSpanError(span,
+					fmt.Errorf("delete %s: %w", f.Path, ErrOutsideRoot))
+			}
+			files = append(files, f)
+		}
+	}
+	if len(files) > 0 {
+		removed := make([]string, 0, len(files))
+		for _, f := range files {
+			removed = append(removed, f.Path)
+		}
+		defer mediaserver.RefreshInBackground(
+			ctx, s.ms, mediaserver.KindMusic, root, removed...,
+		)
+	}
+	for _, f := range files {
+		// A file already gone is what the delete wanted; its row still goes.
+		if err := library.RemoveMediaFile(ctx, f.Path, root); err != nil &&
+			!errors.Is(err, fs.ErrNotExist) {
+			return otelx.RecordSpanError(span, err)
+		}
+		if err := s.db.DeleteMediaFile(ctx, f.ID); err != nil {
+			return otelx.RecordSpanError(span,
+				fmt.Errorf("delete media file %d: %w", f.ID, err))
+		}
+	}
+	span.SetAttributes(attribute.Int("files.deleted", len(files)))
+	if err := s.db.DeleteAlbumTracks(ctx, owner.ID, ids); err != nil {
+		return otelx.RecordSpanError(span, err)
+	}
+	return otelx.RecordSpanError(span,
+		s.db.ClearChange(ctx, owner, metadatachange.KindTracksUnlisted))
 }

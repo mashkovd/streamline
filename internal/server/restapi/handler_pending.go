@@ -15,7 +15,6 @@ import (
 	"github.com/datahearth/streamline/ent"
 	entartist "github.com/datahearth/streamline/ent/artist"
 	"github.com/datahearth/streamline/ent/downloadrecord"
-	enttvshow "github.com/datahearth/streamline/ent/tvshow"
 	"github.com/datahearth/streamline/internal/config"
 	"github.com/datahearth/streamline/internal/download"
 	"github.com/datahearth/streamline/internal/library"
@@ -121,12 +120,13 @@ func (s *Server) IdentifyPending(
 			ctx, request.Id, bookID, downloadrecord.BookKind(slot), reasonIdentified,
 		)
 	case IdentifyPendingRequestKindSeries:
-		ep, eps, resp := s.identifySeries(ctx, rec, providerID)
+		filing, resp := s.identifySeries(ctx, rec, providerID)
 		if resp != nil {
 			return resp, nil
 		}
 		err = s.store.IdentifyDownloadRecord(
-			ctx, request.Id, 0, ep, eps, reasonIdentified,
+			ctx, request.Id, 0, filing.anchor, filing.episodes, filing.scope,
+			reasonIdentified,
 		)
 	default:
 		m, resp := s.identifyMovie(ctx, providerID)
@@ -134,7 +134,7 @@ func (s *Server) IdentifyPending(
 			return resp, nil
 		}
 		err = s.store.IdentifyDownloadRecord(
-			ctx, request.Id, m, 0, nil, reasonIdentified,
+			ctx, request.Id, m, 0, nil, "", reasonIdentified,
 		)
 	}
 	if err != nil {
@@ -268,17 +268,25 @@ func (s *Server) identifyBook(
 	}
 }
 
+// seriesFiling is how a release is filed within a show: the episode the record
+// anchors to, the episodes its torrent covers and what it covers of the show.
+type seriesFiling struct {
+	anchor   uint32
+	episodes []uint32
+	scope    downloadrecord.Scope
+}
+
 // identifySeries resolves tvdbID to a show — adding it when the library does
-// not have it — and returns the episode the record should anchor to and the
-// episodes its torrent covers. A non-nil response is the caller's return value.
+// not have it — and returns how the record is filed within it. A non-nil
+// response is the caller's return value.
 func (s *Server) identifySeries(
 	ctx context.Context, rec *ent.DownloadRecord, tvdbID uint32,
-) (uint32, []uint32, IdentifyPendingResponseObject) {
+) (seriesFiling, IdentifyPendingResponseObject) {
 	// FindTVShowByTVDBID reports "not in the library" as a nil row with a nil
 	// error, so the row is what decides, not the error.
 	existing, err := s.store.FindTVShowByTVDBID(ctx, tvdbID)
 	if err != nil {
-		return 0, nil, IdentifyPending500JSONResponse{
+		return seriesFiling{}, IdentifyPending500JSONResponse{
 			InternalErrorJSONResponse: errInternal(ctx, err),
 		}
 	}
@@ -286,9 +294,9 @@ func (s *Server) identifySeries(
 	if existing != nil {
 		id = existing.ID
 	} else {
-		added, aerr := s.tvshows.Add(ctx, tvdbID, "")
+		added, aerr := s.tvshows.Add(ctx, tvdbID, "", "")
 		if aerr != nil {
-			return 0, nil, IdentifyPending422JSONResponse{
+			return seriesFiling{}, IdentifyPending422JSONResponse{
 				UnprocessableEntityJSONResponse: errUnprocessable(
 					fmt.Sprintf("could not add that series: %v", aerr),
 				),
@@ -301,21 +309,33 @@ func (s *Server) identifySeries(
 	// the seasons the episode anchor is resolved against.
 	show, err := s.tvshows.Get(ctx, id)
 	if err != nil {
-		return 0, nil, IdentifyPending500JSONResponse{
+		return seriesFiling{}, IdentifyPending500JSONResponse{
 			InternalErrorJSONResponse: errInternal(ctx, err),
 		}
 	}
 	parsed := library.Parse(rec.Title)
-	ep := download.AdoptionEpisode(parsed, show)
+	ep := download.AdoptionEpisode(rec.Title, show)
 	if ep == nil {
-		return 0, nil, IdentifyPending422JSONResponse{
+		missing := fmt.Sprintf("season %d", parsed.Season)
+		switch {
+		case parsed.TitledSpecial && parsed.Season == 0:
+			missing = "specials"
+		case parsed.TitledSpecial:
+			// A special goes to season 0 first, then to the season it names.
+			missing = "specials and no " + missing
+		}
+		return seriesFiling{}, IdentifyPending422JSONResponse{
 			UnprocessableEntityJSONResponse: errUnprocessable(fmt.Sprintf(
-				"%s has no season %d to file this release against",
-				show.Title, parsed.Season,
+				"%s has no %s to file this release against",
+				show.Title, missing,
 			)),
 		}
 	}
-	return ep.ID, download.AdoptionEpisodes(parsed, show), nil
+	return seriesFiling{
+		anchor:   ep.ID,
+		episodes: download.AdoptionEpisodes(rec.Title, show),
+		scope:    download.AdoptionScope(rec.Title, show),
+	}, nil
 }
 
 func (s *Server) identifyMovie(
@@ -393,9 +413,14 @@ func (s *Server) PreviewPending(
 			),
 		}, nil
 	}
+	// As the importer: by title for a proposal filed for one special only.
+	var special *ent.Episode
+	if ids := db.RecordEpisodeIDs(rec); len(ids) == 1 {
+		special = library.SpecialOf(show, ids[0])
+	}
 	return PreviewPending200JSONResponse{
 		PendingPreviewJSONResponse: PendingPreviewJSONResponse(
-			previewPack(files, show, rec.Title),
+			previewPack(files, show, special, rec.Title),
 		),
 	}, nil
 }
@@ -412,14 +437,16 @@ func (s *Server) PreviewPending(
 // download client, so upgrades/keeps are decided on filename and size alone
 // and the import may land on a slightly different split.
 func previewPack(
-	files []download.TorrentFile, show *ent.TVShow, releaseTitle string,
+	files []download.TorrentFile,
+	show *ent.TVShow,
+	special *ent.Episode,
+	releaseTitle string,
 ) PendingPreview {
 	out := PendingPreview{
 		Imports:  []PendingPreviewEpisode{},
 		Upgrades: []PendingPreviewEpisode{},
 		Keeps:    []PendingPreviewEpisode{},
 	}
-	anime := show.Type == enttvshow.TypeAnime
 	profile, hasProfile := config.ResolveScoredProfile(
 		config.MediaSeries,
 		show.QualityProfile,
@@ -432,9 +459,7 @@ func previewPack(
 			library.SampleRe.MatchString(name) {
 			continue
 		}
-		season, ep := library.MatchEpisodeInSeason(
-			library.Parse(name), show.Edges.Seasons, anime,
-		)
+		season, ep := library.MatchFileEpisode(name, show, special)
 		if ep == nil {
 			out.Unmatched++
 			continue

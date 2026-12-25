@@ -31,6 +31,9 @@ var minRole = map[string]string{
 	"ClearCompletedHistory":     roleAdmin,
 	"DeleteHistoryItem":         roleAdmin,
 	"RetryFailedImport":         roleAdmin,
+	"BlockHistoryRelease":       roleAdmin,
+	"ListBlockedReleases":       roleRequestOnly,
+	"UnblockRelease":            roleAdmin,
 	"ListPending":               roleRequestOnly,
 	"ListMetadataChanges":       roleAdmin,
 	"GetMetadataChangeCounts":   roleAdmin,
@@ -45,6 +48,7 @@ var minRole = map[string]string{
 	"GetDownloadQueue":          roleRequestOnly,
 	"CancelQueueItem":           roleAdmin,
 	"PauseQueueItem":            roleAdmin,
+	"ReplaceQueueItem":          roleAdmin,
 	"ResumeQueueItem":           roleAdmin,
 	"ResolveHeldDownload":       roleAdmin,
 	"GetHeldDownloadTrackPlan":  roleAdmin,
@@ -74,6 +78,7 @@ var minRole = map[string]string{
 
 	"ListUpcomingReleases": roleRequestOnly,
 	"ListLibraryArrivals":  roleRequestOnly,
+	"GetLibrarySummary":    roleRequestOnly,
 
 	"GetConfigAuth":           roleAdmin,
 	"UpdateConfigAuth":        roleAdmin,
@@ -231,6 +236,7 @@ var minRole = map[string]string{
 	"DeleteMusicArtist":          roleMember,
 	"RefreshMusicArtist":         roleMember,
 	"PatchMusicAlbum":            roleMember,
+	"DeleteMusicAlbum":           roleMember,
 	"ListMusicAlbumEditions":     roleMember,
 	"SetMusicAlbumEdition":       roleMember,
 	"GetMusicAlbumTags":          roleMember,

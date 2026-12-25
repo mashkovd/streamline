@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/mock"
 
 	"github.com/datahearth/streamline/ent"
+	"github.com/datahearth/streamline/ent/downloadrecord"
 	"github.com/datahearth/streamline/internal/db"
 	"github.com/datahearth/streamline/internal/download"
 	"github.com/datahearth/streamline/internal/indexer"
@@ -139,7 +140,7 @@ var _ = Describe("Handler: Series", Label("unit", "server", "series"), func() {
 		}
 
 		It("422s with no_quality_profile when no profile resolves", func() {
-			app.tvshows.EXPECT().Add(mock.Anything, uint32(9), "gone").
+			app.tvshows.EXPECT().Add(mock.Anything, uint32(9), "gone", "").
 				Return(nil, tvshow.ErrNoQualityProfile).Once()
 
 			resp := post()
@@ -149,8 +150,26 @@ var _ = Describe("Handler: Series", Label("unit", "server", "series"), func() {
 			Expect(body).To(HaveKeyWithValue("code", "no_quality_profile"))
 		})
 
+		// One call: the preset is written with the show, so the mock sees no
+		// Update after the add.
+		It("hands the monitoring preset to the add itself", func() {
+			app.tvshows.EXPECT().Add(mock.Anything, uint32(9), "", "future").
+				Return(&ent.TVShow{ID: 3, TvdbID: 9, Title: "Show"}, nil).Once()
+
+			req := app.req(
+				http.MethodPost,
+				"/api/v1/series",
+				app.adminKey,
+				strings.NewReader(`{"tvdb_id":9,"preset":"future"}`),
+			)
+			req.Header.Set("Content-Type", "application/json")
+			resp := app.do(req)
+			DeferCleanup(resp.Body.Close)
+			Expect(resp.StatusCode).To(Equal(http.StatusCreated))
+		})
+
 		It("500s, not 409s, when the add fails for any other reason", func() {
-			app.tvshows.EXPECT().Add(mock.Anything, uint32(9), "gone").
+			app.tvshows.EXPECT().Add(mock.Anything, uint32(9), "gone", "").
 				Return(nil, fmt.Errorf("create tv show: %w", context.Canceled)).
 				Once()
 
@@ -466,11 +485,11 @@ var _ = Describe("Handler: Series", Label("unit", "server", "series"), func() {
 	})
 
 	Describe("BrowseSeasonReleases", func() {
-		It("returns ranked season-pack results", func() {
+		It("marks season packs with a conflicting year without hiding them", func() {
 			app.tvshows.EXPECT().Get(mock.Anything, uint32(3)).
 				Return(&ent.TVShow{
 					ID: 3, Title: "Breaking Bad",
-					OriginalTitle: "Breaking Bad (US)", TvdbID: 81189,
+					OriginalTitle: "Breaking Bad (US)", TvdbID: 81189, Year: 2008,
 				}, nil).
 				Once()
 			app.indexers.EXPECT().
@@ -478,6 +497,11 @@ var _ = Describe("Handler: Series", Label("unit", "server", "series"), func() {
 					uint32(81189), "", uint16(1)).
 				Return([]indexer.SearchResult{
 					{Title: "BB S01 1080p", Download: "magnet:x", Seeders: 20},
+					{
+						Title:    "Breaking Bad 2024 S01 1080p",
+						Download: "magnet:y",
+						Seeders:  40,
+					},
 				}, nil).Once()
 			app.store.EXPECT().
 				ListReleaseGrabs(mock.Anything, uint32(0), uint32(3), mock.Anything, mock.Anything).
@@ -491,14 +515,19 @@ var _ = Describe("Handler: Series", Label("unit", "server", "series"), func() {
 			defer resp.Body.Close()
 			Expect(resp.StatusCode).To(Equal(http.StatusOK))
 
-			var body struct {
-				Items []struct {
-					Title string `json:"title"`
-				} `json:"items"`
-			}
+			var body SearchResultsJSONResponse
 			Expect(json.NewDecoder(resp.Body).Decode(&body)).To(Succeed())
-			Expect(body.Items).To(HaveLen(1))
-			Expect(body.Items[0].Title).To(Equal("BB S01 1080p"))
+			Expect(body.Items).To(HaveLen(2))
+			for _, item := range body.Items {
+				if item.Title == "Breaking Bad 2024 S01 1080p" {
+					Expect(item.Rejected).To(HaveValue(BeTrue()))
+					Expect(
+						item.RejectReason,
+					).To(HaveValue(Equal("release names another year: 2024")))
+				} else {
+					Expect(item.Title).To(Equal("BB S01 1080p"))
+				}
+			}
 		})
 
 		It("404s when the series is missing", func() {
@@ -624,9 +653,10 @@ var _ = Describe("Handler: Series", Label("unit", "server", "series"), func() {
 	})
 
 	Describe("GrabSeasonRelease", func() {
-		It("grabs a season pack and returns 202", func() {
+		It("allows an explicit manual grab despite the browse warning", func() {
 			app.tvshows.EXPECT().Get(mock.Anything, uint32(3)).
-				Return(&ent.TVShow{ID: 3}, nil).Once()
+				Return(&ent.TVShow{ID: 3, Title: "Breaking Bad", Year: 2008}, nil).
+				Once()
 			app.tvshows.EXPECT().
 				GrabSeasonRelease(mock.Anything, uint32(3), uint16(1),
 					mock.AnythingOfType("indexer.SearchResult"), false).
@@ -637,7 +667,7 @@ var _ = Describe("Handler: Series", Label("unit", "server", "series"), func() {
 				"/api/v1/series/3/seasons/1/grab",
 				app.adminKey,
 				strings.NewReader(
-					`{"title":"BB S01","download_url":"magnet:x","size":1,"seeders":1}`,
+					`{"title":"Breaking Bad 2024 S01","download_url":"magnet:x","size":1,"seeders":1}`,
 				),
 			)
 			req.Header.Set("Content-Type", "application/json")
@@ -766,7 +796,7 @@ var _ = Describe("Handler: Series", Label("unit", "server", "series"), func() {
 					"BB S01E01",
 				)
 				app.downloads.EXPECT().
-					GrabEpisode(mock.Anything, mock.AnythingOfType("indexer.SearchResult"),
+					GrabEpisode(scopedCtx(downloadrecord.ScopeEpisode), mock.AnythingOfType("indexer.SearchResult"),
 						uint32(5), mock.Anything).
 					Return(nil, grabErr).Once()
 
@@ -1053,7 +1083,7 @@ var _ = Describe("Handler: Series", Label("unit", "server", "series"), func() {
 				Return(&withTree, nil).Once()
 			app.indexers.EXPECT().
 				SearchEpisode(mock.Anything, []string{"Breaking Bad", "Breaking Bad (US)"}, mock.Anything,
-					uint32(81189), "", uint16(1), uint16(2)).
+					uint32(81189), "", uint16(1), uint16(2), mock.Anything).
 				Return(results, 0, nil).Once()
 			app.store.EXPECT().
 				ListReleaseGrabs(mock.Anything, uint32(0), uint32(3), mock.Anything, mock.Anything).
@@ -1080,7 +1110,7 @@ var _ = Describe("Handler: Series", Label("unit", "server", "series"), func() {
 				Return(&withTree, nil).Once()
 			app.indexers.EXPECT().
 				SearchEpisode(mock.Anything, []string{"Breaking Bad", "Breaking Bad (US)"}, mock.Anything,
-					uint32(81189), "", uint16(1), uint16(2)).
+					uint32(81189), "", uint16(1), uint16(2), mock.Anything).
 				Return(nil, 4, nil).Once()
 
 			resp := app.do(app.req(http.MethodPost,
@@ -1094,6 +1124,77 @@ var _ = Describe("Handler: Series", Label("unit", "server", "series"), func() {
 			Expect(json.NewDecoder(resp.Body).Decode(&body)).To(Succeed())
 			Expect(body.Items).To(BeEmpty())
 			Expect(body.HiddenPacks).To(HaveValue(Equal(4)))
+		})
+
+		It("searches a special by its title as well", func() {
+			withTree := *show
+			withTree.Title = "Quiet Hours"
+			withTree.OriginalTitle = "Quiet Hours (US)"
+			withTree.Edges.Seasons = []*ent.Season{
+				{
+					ID:     9,
+					Number: 0,
+					Edges: ent.SeasonEdges{
+						Episodes: []*ent.Episode{
+							{ID: 89, Number: 2, Title: "Gag Reel"},
+							{
+								ID: 90, Number: 3, Title: "Another Night",
+								AirDate: time.Date(2014, 3, 9, 0, 0, 0, 0, time.UTC),
+							},
+						},
+					},
+				},
+			}
+			app.tvshows.EXPECT().Get(mock.Anything, uint32(3)).
+				Return(&withTree, nil).Once()
+			app.indexers.EXPECT().
+				SearchEpisode(mock.Anything, []string{"Quiet Hours", "Quiet Hours (US)"}, mock.Anything,
+					uint32(81189), "", uint16(0), uint16(3),
+					library.SpecialSet{
+						ShowYear: withTree.Year,
+						Specials: []library.Special{
+							{Title: "Another Night", Year: 2014},
+							{Title: "Gag Reel"},
+						},
+					}).
+				Return(nil, 0, nil).Once()
+
+			resp := app.do(app.req(http.MethodPost,
+				"/api/v1/series/3/episodes/90/search", app.adminKey, nil))
+			defer resp.Body.Close()
+			Expect(resp.StatusCode).To(Equal(http.StatusOK))
+		})
+
+		It("answers indexers_unavailable when no indexer answered", func() {
+			withTree := *show
+			withTree.Edges.Seasons = []*ent.Season{{
+				ID:     9,
+				Number: 0,
+				Edges: ent.SeasonEdges{Episodes: []*ent.Episode{
+					{ID: 90, Number: 3, Title: "Another Night"},
+				}},
+			}}
+			app.tvshows.EXPECT().Get(mock.Anything, uint32(3)).
+				Return(&withTree, nil).Once()
+			app.indexers.EXPECT().
+				SearchEpisode(mock.Anything, mock.Anything, mock.Anything,
+					uint32(81189), "", uint16(0), uint16(3), mock.Anything).
+				Return(nil, 0, &indexer.UnavailableError{
+					Failures: []indexer.IndexerFailure{{
+						Indexer: "Prowlarr", Outcome: "error",
+						Err: errors.New("boom"),
+					}},
+				}).Once()
+
+			resp := app.do(app.req(http.MethodPost,
+				"/api/v1/series/3/episodes/90/search", app.adminKey, nil))
+			defer resp.Body.Close()
+			Expect(resp.StatusCode).To(Equal(http.StatusBadGateway))
+
+			var body Error
+			Expect(json.NewDecoder(resp.Body).Decode(&body)).To(Succeed())
+			Expect(body.Code).NotTo(BeNil())
+			Expect(*body.Code).To(Equal("indexers_unavailable"))
 		})
 	})
 
@@ -1223,3 +1324,10 @@ var _ = Describe("Handler: Series", Label("unit", "server", "series"), func() {
 		})
 	})
 })
+
+// scopedCtx matches a context marked with the scope a TV grab is for.
+func scopedCtx(scope downloadrecord.Scope) any {
+	return mock.MatchedBy(func(ctx context.Context) bool {
+		return download.ScopeOf(ctx) == scope
+	})
+}

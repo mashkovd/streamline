@@ -1,11 +1,10 @@
 <script lang="ts">
 	import ChangeBanners from "@components/changes/ChangeBanners.svelte";
-	import Button from "@components/shared/Button.svelte";
 	import { oneOf, param, setParam, syncRouteQuery } from "@lib/url-state.svelte";
 	import { createQuery, useQueryClient } from "@tanstack/svelte-query";
-	import { Radar, Search, Tags, Upload, UserRound } from "@lucide/svelte";
+	import { Tags, Upload, UserRound } from "@lucide/svelte";
 	import { api, errorText } from "@lib/api";
-	import { createAction, deleteFailed, monitorToast, MUSIC, searchFailed, updateFailed } from "@lib/actions";
+	import { createAction, deleteFailed, monitorToast, MUSIC, updateFailed } from "@lib/actions";
 	import { auth } from "@lib/auth.svelte";
 	import { runBulk } from "@lib/bulk";
 	import { twMerge } from "tailwind-merge";
@@ -25,11 +24,18 @@
 	import ReleaseList from "@components/music/ReleaseList.svelte";
 	import ReleasePanel from "@components/music/ReleasePanel.svelte";
 	import ReleaseAccordion from "@components/music/ReleaseAccordion.svelte";
+	import { createAutoSearch } from "@lib/auto-search.svelte";
+	import PhoneActionBar from "@components/shared/PhoneActionBar.svelte";
+	import SearchButtons from "@components/shared/SearchButtons.svelte";
+	import SearchOutcome from "@components/shared/SearchOutcome.svelte";
 	import ReleaseSearchModal from "@components/music/ReleaseSearchModal.svelte";
 	import ReleaseTagsModal from "@components/music/ReleaseTagsModal.svelte";
 	import UploadSheet from "@components/shared/UploadSheet.svelte";
 	import type { UploadEntry } from "@lib/upload";
-	import DetailHistory from "@components/shared/DetailHistory.svelte";
+	import DetailHistory, {
+		HISTORY_KINDS,
+		type HistoryKind,
+	} from "@components/shared/DetailHistory.svelte";
 	import { swipeTabs } from "@lib/swipe-tabs";
 	import { countMissing } from "@lib/nouns";
 	import {
@@ -58,6 +64,7 @@
 		withTrackCredits,
 	} from "@lib/music-books";
 	import { m as i18n } from "@lib/paraglide/messages.js";
+	import { documentTitle } from "@lib/page-title.svelte";
 
 	let id = $state("");
 	let selectedId = $state<number | null>(null);
@@ -79,6 +86,8 @@
 	// does. The release is written only with the discography open, or reading
 	// it back would land on the discography.
 	const TAB_KEYS = ["overview", "discography", "credits", "history"];
+	let historyKind = $state<HistoryKind>("all");
+
 	syncRouteQuery(
 		/^\/music\/\d+$/,
 		(p, path) => {
@@ -90,12 +99,14 @@
 			selectedId = rel;
 			openId = rel;
 			tab = oneOf(param(p, "tab"), TAB_KEYS, rel ? "discography" : "overview");
+			historyKind = oneOf(param(p, "events"), HISTORY_KINDS, "all");
 		},
 		() => {
 			const p = new URLSearchParams();
 			const rel = tab === "discography" ? selectedId : null;
 			setParam(p, "tab", tab, rel ? "discography" : "overview");
 			if (rel) p.set("release", String(rel));
+			if (tab === "history") setParam(p, "events", historyKind, "all");
 			return p;
 		},
 	);
@@ -124,6 +135,14 @@
 		artist ? (artist.albums.find((r) => r.id === selectedId) ?? defaultRelease(artist.albums)) : undefined,
 	);
 	let open = $derived(openId === null ? selected?.id : openId);
+	// An album is named only while the URL carries it (?release= on the
+	// discography), not for the release the discography opens on by default.
+	$effect(() =>
+		documentTitle.claim(`/music/${id}`, [
+			tab === "discography" && selected?.id === selectedId ? selected?.title : null,
+			artist?.name,
+		]),
+	);
 	// Only the Discography tab shows these. Every track's credits load behind the
 	// page, and the release being looked at does not wait for them. Megabytes for
 	// a large discography and only hydration changes them, so the key stays out of
@@ -192,6 +211,14 @@
 		succeeded: (r) => monitorToast(!r.monitored),
 	}));
 	const toggleRelease = (r: Release) => monitorRelease.mutate(r);
+	const monitorTrack = createAction<Track>(() => ({
+		run: (t) => api(`/music/tracks/${t.id}`, { method: "PATCH", body: { monitored: !t.monitored } }),
+		refresh: MUSIC,
+		failed: updateFailed,
+		succeeded: (t) => monitorToast(!t.monitored),
+	}));
+	const toggleTrack = (t: Track) => monitorTrack.mutate(t);
+	let monitorTrackPending = $derived(monitorTrack.isPending ? monitorTrack.variables?.id : null);
 	const monitorGroup = createAction<{ releases: Release[]; monitored: boolean }>(() => ({
 		run: async ({ releases, monitored }) => {
 			const res = await runBulk(
@@ -224,16 +251,28 @@
 				? i18n.music_tags_panel_written_one({ count: String(queued) })
 				: i18n.music_tags_panel_written_other({ count: String(queued) }),
 	}));
-	const searchNow = createAction<{ path: string; title: string }>(() => ({
-		run: ({ path }) => api(path, { method: "POST" }),
-		refresh: [],
-		failed: searchFailed,
-		succeeded: ({ title }) => i18n.music_search_started({ title }),
-	}));
-	function searchMissing() {
-		if (artist) searchNow.mutate({ path: `/music/artists/${id}/search-now`, title: artist.name });
-	}
-	const searchRelease = (r: Release) => searchNow.mutate({ path: `/music/albums/${r.id}/search-now`, title: r.title });
+	const autoSearch = createAutoSearch();
+	let artistKey = $derived(`artist:${id}`);
+	let search = $derived(autoSearch.state(artistKey));
+	// One pass per wanted release, each leaving its own event; a release whose
+	// tracks are still being fetched is never searched.
+	const searchMissing = () =>
+		void autoSearch.run(artistKey, {
+			path: `/music/artists/${id}/search-now`,
+			owner: `artist_id=${id}`,
+			expected: artist?.albums.filter((r) => r.monitored && r.status === "wanted" && !r.tracks_pending).length,
+			refresh: MUSIC,
+		});
+	const releaseKey = (r: Release) => `album:${r.id}`;
+	const searchOf = (r: Release) => autoSearch.state(releaseKey(r));
+	const searchRelease = (r: Release) =>
+		void autoSearch.run(releaseKey(r), {
+			path: `/music/albums/${r.id}/search-now`,
+			owner: `artist_id=${id}`,
+			match: (e) => e.album?.id === r.id,
+			refresh: MUSIC,
+		});
+	const openManualArtist = () => openManual("artist");
 	let deletingTrack = $state<Track | null>(null);
 	let tagsRelease = $state<Release | null>(null);
 	type UploadTarget = { target: "album" | "track" | "artist"; id: number; hasFiles: boolean; initial?: UploadEntry[] };
@@ -409,13 +448,13 @@
 				{#if canEdit}
 					<!-- Two lines from md, as on the series page: what the artist follows
 					     (label, select, bookmark), then the searches and the menu.
-					     The automatic search (Search missing, or Search now with nothing
-					     wanted) and Manual search, which lists results to pick from for
-					     the discography or one release. One flow in DOM order: a phone
+					     The automatic search is there while a release is wanted; Manual
+					     search lists results to pick from for the discography or one
+					     release. One flow in DOM order: a phone
 					     keeps label over select + bookmark + menu, with the searches in
-					     the pinned bar. The other buttons are icons below 700px of row: in
-					     French the labelled row is 695, and the menu would wrap onto a
-					     third line. -->
+					     the pinned bar. The other buttons are icons below 740px of row,
+					     which the labelled one takes in French: the menu would wrap onto
+					     a third line. -->
 					<div class="@container">
 					<div class="flex flex-wrap items-center gap-2 md:gap-x-2.5 md:gap-y-3">
 						<span class="basis-full eyebrow text-[10.5px] text-fg-subtle md:basis-auto">{i18n.action_monitor()}</span>
@@ -428,30 +467,16 @@
 						/>
 						<MonitorToggle monitored={artist.monitor !== "none"} onToggle={toggleMonitor} pending={setMonitor.isPending} />
 						<span class="hidden h-0 basis-full md:block" aria-hidden="true"></span>
-						<!-- Always offered, as the book page's Search now: with nothing
-						     wanted it looks for upgrades to what the profile allows. -->
-						<Button
-							class="hidden h-11 md:inline-flex"
-							type="button"
-							onclick={searchMissing}
-							disabled={artist.monitor === "none"}
-						>
-							<Radar size={16} aria-hidden="true" />
-							{tally.wanted > 0 ? i18n.music_search_missing() : i18n.music_search_now()}
-						</Button>
-						<button
-							type="button"
-							onclick={() => openManual("artist")}
-							aria-label={i18n.action_manual_search()}
-							title={i18n.action_manual_search()}
-							class={twMerge(
-								"hidden h-11 min-w-11 items-center justify-center gap-2 rounded-lg border border-border-strong bg-white/[0.08] text-[14px] font-medium text-fg backdrop-blur-sm transition hover:bg-white/[0.14] md:inline-flex",
-								"px-3 @min-[700px]:px-4",
-							)}
-						>
-							<Search size={16} aria-hidden="true" />
-							<span class="hidden @min-[700px]:inline">{i18n.action_manual_search()}</span>
-						</button>
+						<span class="hidden md:contents">
+							<SearchButtons
+								labelFrom={740}
+								onAuto={tally.wanted > 0 ? searchMissing : undefined}
+								{search}
+								count={tally.wanted}
+								countLabel={i18n.music_n_wanted({ count: String(tally.wanted) })}
+								onManual={openManualArtist}
+							/>
+						</span>
 						{#if artist.tracks_have > 0}
 							<button
 								type="button"
@@ -459,12 +484,12 @@
 								aria-label={i18n.music_tags_panel_button()}
 								title={i18n.music_tags_panel_button()}
 								class={twMerge(
-									"inline-flex h-11 min-w-11 items-center justify-center gap-2 rounded-lg border border-border-strong bg-white/[0.08] text-[14px] font-medium text-fg backdrop-blur-sm transition hover:bg-white/[0.14]",
-									"px-3 @min-[700px]:px-4",
+									"inline-flex h-11 min-w-11 items-center justify-center gap-2 rounded-md border border-border-strong bg-white/[0.08] text-[14px] font-medium text-fg backdrop-blur-sm transition hover:bg-white/[0.14]",
+									"px-3 @min-[740px]:px-4",
 								)}
 							>
 								<Tags size={16} aria-hidden="true" />
-								<span class="hidden @min-[700px]:inline">{i18n.music_tags_panel_button()}</span>
+								<span class="hidden @min-[740px]:inline">{i18n.music_tags_panel_button()}</span>
 							</button>
 						{/if}
 						<button
@@ -473,12 +498,12 @@
 							aria-label={i18n.upload_button()}
 							title={i18n.upload_button()}
 							class={twMerge(
-								"inline-flex h-11 min-w-11 items-center justify-center gap-2 rounded-lg border border-border-strong bg-white/[0.08] text-[14px] font-medium text-fg backdrop-blur-sm transition hover:bg-white/[0.14]",
-								"px-3 @min-[700px]:px-4",
+								"inline-flex h-11 min-w-11 items-center justify-center gap-2 rounded-md border border-border-strong bg-white/[0.08] text-[14px] font-medium text-fg backdrop-blur-sm transition hover:bg-white/[0.14]",
+								"px-3 @min-[740px]:px-4",
 							)}
 						>
 							<Upload size={16} aria-hidden="true" />
-							<span class="hidden @min-[700px]:inline">{i18n.upload_button()}</span>
+							<span class="hidden @min-[740px]:inline">{i18n.upload_button()}</span>
 						</button>
 						<LibraryActions
 							base={`/music/artists/${artist.id}`}
@@ -492,6 +517,7 @@
 							filesLabel={i18n.music_delete_files_label()}
 						/>
 					</div>
+					<SearchOutcome {search} onRetry={searchMissing} onManual={openManualArtist} class="mt-3 hidden md:flex" />
 					</div>
 				{/if}
 			{/snippet}
@@ -526,6 +552,7 @@
 					openId={open}
 					onToggle={(rid) => (openId = open === rid ? -1 : rid)}
 					{canEdit}
+					{searchOf}
 					onSearch={searchRelease}
 					onManualSearch={(r) => openManual(String(r.id))}
 					onMonitor={toggleRelease}
@@ -533,6 +560,8 @@
 					onMonitorGroup={toggleGroup}
 					onManualSearchTrack={(r) => openManual(String(r.id))}
 					onDeleteTrack={(t) => (deletingTrack = t)}
+					onMonitorTrack={toggleTrack}
+					{monitorTrackPending}
 					onTags={(r) => (tagsRelease = r)}
 					onUpload={uploadRelease}
 					onUploadTrack={uploadTrack}
@@ -560,12 +589,15 @@
 						release={withTrackCredits(selected, trackCredits)}
 						artistId={artist.id}
 						{canEdit}
+						search={searchOf(selected)}
 						onSearch={() => searchRelease(selected)}
 						onManualSearch={() => openManual(String(selected.id))}
 						onMonitor={() => toggleRelease(selected)}
 						monitorPending={monitorRelease.isPending}
 						onManualSearchTrack={() => openManual(String(selected.id))}
 						onDeleteTrack={(t) => (deletingTrack = t)}
+						onMonitorTrack={toggleTrack}
+						{monitorTrackPending}
 						onTags={() => (tagsRelease = selected)}
 						onUpload={() => uploadRelease(selected)}
 						onUploadTrack={uploadTrack}
@@ -590,7 +622,7 @@
 			</div>
 		{:else if tab === "history"}
 			<div class="px-4 py-6 md:px-8">
-				<DetailHistory artistId={artist.id} />
+				<DetailHistory artistId={artist.id} bind:kind={historyKind} />
 			</div>
 		{:else}
 			<!-- The movie and series overview: about and people on the left, the
@@ -621,30 +653,19 @@
 		</div>
 
 		{#if canEdit}
-			<!-- Phone: the searches, as on the book page — the automatic one, then
-			     the manual one as an icon. -->
-			<div
-				class="fixed inset-x-0 bottom-[calc(env(safe-area-inset-bottom)+3.5rem)] z-30 flex items-center gap-2 border-t border-border bg-bg-elevated/95 px-3 pb-4 pt-2.5 backdrop-blur-md md:hidden"
-			>
-					<button
-						type="button"
-						onclick={searchMissing}
-						disabled={artist.monitor === "none"}
-						class="inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-2 rounded-lg bg-accent text-[14px] font-semibold text-fg-on-accent disabled:opacity-50"
-					>
-						<Radar size={16} aria-hidden="true" />
-						{tally.wanted > 0 ? i18n.music_search_missing() : i18n.music_search_now()}
-					</button>
-					<button
-						type="button"
-						onclick={() => openManual("artist")}
-						aria-label={i18n.action_manual_search()}
-						title={i18n.action_manual_search()}
-						class="grid h-11 w-11 shrink-0 place-items-center rounded-lg border border-border-strong bg-bg-elevated text-fg-muted transition active:bg-surface"
-					>
-						<Search size={18} aria-hidden="true" />
-					</button>
-			</div>
+			<PhoneActionBar label={i18n.music_actions()}>
+				{#snippet above()}
+					<SearchOutcome {search} onRetry={searchMissing} onManual={openManualArtist} onDismiss={() => autoSearch.dismiss(artistKey)} />
+				{/snippet}
+				<SearchButtons
+					bar
+					onAuto={tally.wanted > 0 ? searchMissing : undefined}
+					{search}
+					count={tally.wanted}
+					countLabel={i18n.music_n_wanted({ count: String(tally.wanted) })}
+					onManual={openManualArtist}
+				/>
+			</PhoneActionBar>
 		{/if}
 
 		{#if canEdit}

@@ -17,6 +17,7 @@ import (
 	"github.com/datahearth/streamline/ent/album"
 	"github.com/datahearth/streamline/ent/artist"
 	"github.com/datahearth/streamline/ent/downloadrecord"
+	"github.com/datahearth/streamline/ent/metadatachange"
 	"github.com/datahearth/streamline/internal/config"
 	"github.com/datahearth/streamline/internal/db"
 	"github.com/datahearth/streamline/internal/download"
@@ -24,6 +25,8 @@ import (
 	"github.com/datahearth/streamline/internal/ffmpeg"
 	"github.com/datahearth/streamline/internal/indexer"
 	"github.com/datahearth/streamline/internal/library"
+	"github.com/datahearth/streamline/internal/library/removal"
+	"github.com/datahearth/streamline/internal/media/background"
 	"github.com/datahearth/streamline/internal/mediaserver"
 	"github.com/datahearth/streamline/internal/metadata"
 	"github.com/datahearth/streamline/internal/otelx"
@@ -47,6 +50,11 @@ var (
 	ErrAlbumNotFound   = errors.New("album not found")
 	ErrTrackNotFound   = errors.New("track not found")
 	ErrEditionNotFound = errors.New("that edition is not a release of this album")
+	// ErrAlbumListed refuses to delete an album MusicBrainz still lists: the
+	// next refresh of its artist would add it again.
+	ErrAlbumListed = errors.New(
+		"MusicBrainz still lists this album; stop monitoring it instead",
+	)
 
 	ErrNoQualityProfile = errors.New("no music quality profile configured")
 	ErrUnknownProfile   = errors.New("unknown music quality profile")
@@ -63,6 +71,10 @@ type Manager interface {
 	// as MusicBrainz has it now: db.ErrNotFollowable for one that only
 	// removes the item, db.ErrChangeConflict when it cannot be applied.
 	FollowChange(ctx context.Context, c *ent.MetadataChange) error
+	// FollowUnlistedDeletingFiles follows a tracks_unlisted change and
+	// removes the tracks' files from disk: ErrDeleteFilesUnsupported for any
+	// other change, ErrOutsideRoot when a file lies outside the music root.
+	FollowUnlistedDeletingFiles(ctx context.Context, c *ent.MetadataChange) error
 	Add(ctx context.Context, p AddParams) (*ent.Artist, error)
 	List(ctx context.Context, p db.ListArtistsParams) (ArtistPage, error)
 	Counts(ctx context.Context, p db.ListArtistsParams) (db.ArtistCounts, error)
@@ -73,12 +85,19 @@ type Manager interface {
 	ApplyMonitoredTypes(ctx context.Context) (int, int, error)
 	SetArtistQualityProfile(ctx context.Context, id uint32, profile string) error
 	SetAlbumMonitored(ctx context.Context, id uint32, m bool) error
+	// SetTrackMonitored monitors or cuts one track (db.Store's
+	// SetTrackMonitored): ErrTrackNotFound for an unknown track.
+	SetTrackMonitored(ctx context.Context, id uint32, m bool) error
 	AlbumEditions(
 		ctx context.Context,
 		id uint32,
 	) (*ent.Album, []metadata.ReleaseEdition, error)
 	SetAlbumEdition(ctx context.Context, id uint32, releaseMBID string) error
 	Delete(ctx context.Context, id uint32, deleteFiles bool) error
+	// DeleteAlbum removes an album MusicBrainz no longer has under its
+	// release group: ErrAlbumListed for one it still lists, ErrOutsideRoot
+	// when deleteFiles meets a file outside the music root.
+	DeleteAlbum(ctx context.Context, id uint32, deleteFiles bool) error
 	RefreshOne(ctx context.Context, id uint32) (*ent.Artist, error)
 
 	SearchArtists(ctx context.Context, query string) ([]LookupHit, error)
@@ -187,12 +206,14 @@ type Service struct {
 	links     metadata.ArtistLinkProvider
 	ms        mediaserver.Refresher
 	prober    ffmpeg.Prober
+	removals  removal.Starter
 
 	details         *memo[*metadata.ArtistDetails]
 	lookups         *memo[*lookupBody]
 	releaseSearches *memo[[]metadata.ReleaseGroupSearchResult]
 	hydrate         hydrator
 	seeding         seedingCache
+	background      background.Group
 }
 
 // NewService wires the music service. overviews and photos may be nil, which
@@ -211,17 +232,29 @@ func NewService(
 	links metadata.ArtistLinkProvider,
 	ms mediaserver.Refresher,
 	prober ffmpeg.Prober,
+	removals removal.Starter,
 ) *Service {
 	return &Service{
 		db: store, metadata: meta, posters: p, covers: covers,
 		indexer: idx, download: dl, overviews: overviews, photos: photos,
-		links: links, ms: ms, prober: prober,
+		links: links, ms: ms, prober: prober, removals: removals,
 		details: newMemo[*metadata.ArtistDetails](detailsTTL, detailsCacheLimit),
 		lookups: newMemo[*lookupBody](detailsTTL, detailsCacheLimit),
 		releaseSearches: newMemo[[]metadata.ReleaseGroupSearchResult](
 			detailsTTL, detailsCacheLimit,
 		),
 	}
+}
+
+// StopBackground cancels the work the service runs off its callers'
+// goroutines (the hydration worker, cover resolution, the artist overview and
+// photo step, the album tag write, search now) and waits for it to return, so
+// none of it lands after the caller's own teardown. A media server refresh
+// (mediaserver.RefreshInBackground) is not part of it: it calls only the
+// Refresher, and starts nothing without one. The server never calls it: that
+// work lives as long as the process.
+func (s *Service) StopBackground() {
+	s.background.Stop()
 }
 
 // Adder is the slice of the service the request flow and the adoption path
@@ -523,8 +556,39 @@ func (s *Service) SetAlbumMonitored(ctx context.Context, id uint32, m bool) erro
 	return nil
 }
 
+func (s *Service) SetTrackMonitored(ctx context.Context, id uint32, m bool) error {
+	ctx, span := tracer.Start(ctx, "music.set_track_monitored",
+		trace.WithAttributes(
+			attribute.Int("track.id", int(id)),
+			attribute.Bool("monitored", m),
+		))
+	defer span.End()
+	t, err := s.db.FindTrackByID(ctx, id)
+	if err != nil {
+		return otelx.RecordSpanError(span, trackNotFound(err))
+	}
+	// Cutting a track of an unmonitored album changes nothing, so there is no
+	// change to record.
+	if !m && !t.Edges.Album.Monitored {
+		return nil
+	}
+	if err := s.db.SetTrackMonitored(ctx, id, m); err != nil {
+		return otelx.RecordSpanError(span, trackNotFound(err))
+	}
+	albumID := t.Edges.Album.ID
+	if err := events.Record(
+		ctx, nil, events.TypeMonitoringChanged, events.ScopeAlbum, albumID,
+		map[string]any{"monitored": m, "track": t.Title},
+	); err != nil {
+		slog.WarnContext(ctx, "music: record monitoring event failed",
+			"album.id", albumID, "track.id", id, "error", err)
+	}
+	return nil
+}
+
 // Delete removes the artist; albums, tracks and media-file rows cascade in the
-// schema. Files on disk are removed only when deleteFiles is set. The cached
+// schema. Files on disk are removed only when deleteFiles is set, in the
+// background once the rows are gone. The cached
 // artist photo and album covers go with it.
 func (s *Service) Delete(ctx context.Context, id uint32, deleteFiles bool) error {
 	ctx, span := tracer.Start(ctx, "music.delete",
@@ -546,55 +610,44 @@ func (s *Service) Delete(ctx context.Context, id uint32, deleteFiles bool) error
 			return len(a.Edges.CoArtists) > 0
 		},
 	)
-	var torrents []db.TorrentRef
+	var stat db.FileStat
 	if deleteFiles {
-		// Before DeleteArtist: the records name no artist or album after it.
-		torrents = s.download.TitleTorrents(ctx, db.TitleArtist, id)
-		root := config.Get().Library.MusicPath
-		var removed []string
-		defer func() {
-			if len(removed) > 0 {
-				mediaserver.RefreshInBackground(
-					ctx, s.ms, mediaserver.KindMusic, root, removed...,
-				)
-			}
-		}()
+		// From here on the delete goes through whatever becomes of the caller:
+		// measuring a long list of files on slow storage outlasts a client.
+		ctx = context.WithoutCancel(ctx)
+		// Held past the delete, so no tag write or rename changes a file
+		// between its measure and the transaction, or puts one back after it.
+		ids := make([]uint32, 0, len(owned))
 		for _, a := range owned {
-			unlock := library.LockAlbumFiles(a.ID)
+			ids = append(ids, a.ID)
+		}
+		slices.Sort(ids)
+		var files []removal.File
+		for _, albumID := range ids {
+			defer library.LockAlbumFiles(albumID)()
 			// Read again under the lock: the renamer may have moved a
 			// file since the artist was loaded.
-			if fresh, err := s.db.FindAlbumByID(ctx, a.ID); err == nil {
-				a = fresh
+			a, err := s.db.FindAlbumByID(ctx, albumID)
+			if ent.IsNotFound(err) {
+				continue
 			}
-			for _, t := range a.Edges.Tracks {
-				for _, f := range t.Edges.MediaFiles {
-					removed = append(removed, f.Path)
-					if err := library.RemoveTrackedFile(
-						ctx,
-						f,
-						root,
-					); err != nil {
-						slog.ErrorContext(
-							ctx,
-							"music file was not deleted from disk",
-							"artist.id",
-							id,
-							"path",
-							f.Path,
-							"error",
-							err,
-						)
-					}
-				}
+			if err != nil {
+				return otelx.RecordSpanError(span, err)
 			}
-			unlock()
+			files = append(files,
+				removal.Files(db.RootMusic, albumFiles(a)...)...)
+		}
+		if stat, err = removal.Identify(ctx, files); err != nil {
+			return otelx.RecordSpanError(span, err)
 		}
 	}
-	moved, err := s.db.DeleteArtist(ctx, id)
+	moved, err := s.db.DeleteArtist(ctx, id, stat)
 	if err != nil {
 		return otelx.RecordSpanError(span, notFound(err))
 	}
-	s.download.RemoveTitleTorrents(ctx, torrents)
+	if deleteFiles {
+		s.removals.Start(ctx)
+	}
 	if len(moved) > 0 {
 		slog.InfoContext(ctx, "shared albums handed to a co-artist",
 			"artist.id", id, "albums", moved)
@@ -612,6 +665,105 @@ func (s *Service) Delete(ctx context.Context, id uint32, deleteFiles bool) error
 		}
 	}
 	slog.InfoContext(ctx, "artist deleted", "artist.id", id)
+	return nil
+}
+
+// albumGone reports whether MusicBrainz no longer has the album under its
+// release group: a refresh already recorded it removed or merged, or a lookup
+// now answers not found or with another group.
+func (s *Service) albumGone(ctx context.Context, a *ent.Album) (bool, error) {
+	recorded, err := s.db.AlbumHasChange(
+		ctx,
+		a.ID,
+		metadatachange.KindAlbumRemoved,
+		metadatachange.KindAlbumMerged,
+	)
+	if err != nil || recorded {
+		return recorded, err
+	}
+	d, err := s.metadata.GetReleaseGroup(ctx, a.Mbid)
+	switch {
+	case errors.Is(err, metadata.ErrNotFound):
+		return true, nil
+	case err != nil:
+		return false, err
+	}
+	return d.MBID != "" && d.MBID != a.Mbid, nil
+}
+
+// DeleteAlbum removes one album from the library: its tracks, its history
+// and its cover. It is for an album MusicBrainz no longer has under its
+// release group (ErrAlbumListed otherwise), since a refresh adds a listed one
+// back. With deleteFiles its files go from disk, every path checked against
+// the music root before anything is deleted (ErrOutsideRoot, nothing
+// touched), and its torrents go with their data; without it the files stay
+// on disk, untracked.
+func (s *Service) DeleteAlbum(
+	ctx context.Context,
+	id uint32,
+	deleteFiles bool,
+) error {
+	ctx, span := tracer.Start(ctx, "music.delete_album",
+		trace.WithAttributes(
+			attribute.Int("album.id", int(id)),
+			attribute.Bool("delete_files", deleteFiles),
+		))
+	defer span.End()
+
+	a, err := s.db.FindAlbumByID(ctx, id)
+	if ent.IsNotFound(err) {
+		return otelx.RecordSpanError(span, ErrAlbumNotFound)
+	}
+	if err != nil {
+		return otelx.RecordSpanError(span, err)
+	}
+	gone, err := s.albumGone(ctx, a)
+	if err != nil {
+		return otelx.RecordSpanError(span, err)
+	}
+	if !gone {
+		return otelx.RecordSpanError(span, ErrAlbumListed)
+	}
+
+	// Held to the end, so no tag write or rename changes or puts back a file.
+	defer library.LockAlbumFiles(id)()
+	var stat db.FileStat
+	if deleteFiles {
+		// Read again under the lock: the renamer may have moved a file.
+		if a, err = s.db.FindAlbumByID(ctx, id); err != nil {
+			return otelx.RecordSpanError(span, err)
+		}
+		root := config.Get().Library.MusicPath
+		files := albumFiles(a)
+		for _, f := range files {
+			if !library.PathUnderRoot(f.Path, root) {
+				return otelx.RecordSpanError(span,
+					fmt.Errorf("delete %s: %w", f.Path, ErrOutsideRoot))
+			}
+		}
+		// From here on the delete goes through whatever becomes of the caller:
+		// measuring a long list of files on slow storage outlasts a client.
+		ctx = context.WithoutCancel(ctx)
+		stat, err = removal.Identify(ctx, removal.Files(db.RootMusic, files...))
+		if err != nil {
+			return otelx.RecordSpanError(span, err)
+		}
+	}
+	if err := s.db.DeleteAlbum(ctx, id, stat); err != nil {
+		if ent.IsNotFound(err) {
+			err = ErrAlbumNotFound
+		}
+		return otelx.RecordSpanError(span, err)
+	}
+	if deleteFiles {
+		s.removals.Start(ctx)
+	}
+	if err := s.posters.Remove(coverKind, id); err != nil {
+		slog.WarnContext(ctx, "album poster was not removed",
+			"album.id", id, "error", err)
+	}
+	slog.InfoContext(ctx, "album deleted",
+		"album.id", id, "delete_files", deleteFiles)
 	return nil
 }
 

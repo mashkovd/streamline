@@ -106,7 +106,7 @@ Three roles, ranked `admin` (3) > `member` (2) > `request_only` (1):
 | Manage own API keys, sessions, password | ✅ | ✅ | ✅ |
 | Settings, users, indexers, download clients, media servers, quality profiles, schedules, library admin, torrents, transcoding, queue control, adoption review | ✅ | ❌ | ❌ |
 
-That last row is admin-gated end to end: `/config/*`, `/users/*`, `/indexers/*`, `/download-clients/*`, `/media-servers/*`, `/schedules/*`, `/library/*` (except `/library/recent`, the dashboard's arrivals), `/torrents/*`, `/transcoding/*`, adding, editing and approving `/extensions`, `/cardigann/*`, `/metadata-changes/*`, `/stats`, every write under `/quality-profiles/*`, `/music/quality-profiles/*`, `/books/quality-profiles/*`, `/custom-formats/*`, `/activity/*` and `/downloads/*` (pausing, cancelling, clearing, retrying, resolving held imports and deciding adoption proposals), re-identifying a movie or a series, the library-wide actions (`/music/tags/retag`, `/music/monitored-types/apply`, `/series/specials/apply`), plus invites, rotating the signing secret and system info. The reads under the three quality-profile families, `/custom-formats` and `/activity` stay open to every role.
+That last row is admin-gated end to end: `/config/*`, `/users/*`, `/indexers/*`, `/download-clients/*`, `/media-servers/*`, `/schedules/*`, `/library/*` (except `/library/recent` and `/library/summary`, the dashboard's arrivals and library figures), `/torrents/*`, `/transcoding/*`, adding, editing and approving `/extensions`, `/cardigann/*`, `/metadata-changes/*`, `/stats`, every write under `/quality-profiles/*`, `/music/quality-profiles/*`, `/books/quality-profiles/*`, `/custom-formats/*`, `/activity/*` and `/downloads/*` (pausing, cancelling, clearing, retrying, resolving held imports and deciding adoption proposals), re-identifying a movie or a series, the library-wide actions (`/music/tags/retag`, `/music/monitored-types/apply`, `/series/specials/apply`), plus invites, rotating the signing secret and system info. The reads under the three quality-profile families, `/custom-formats` and `/activity` stay open to every role.
 
 Music and books follow the same split as movies and series: browsing is open to every role, while adding, editing, searching, grabbing, renaming and a release's tag panel need `member`. Sending a book to your own e-reader is open to every role, `request_only` included.
 
@@ -215,7 +215,7 @@ It is only ever a **fallback**. An invite carries its own role, chosen by the ad
 
 `admin` is clamped to `member` on both self-registration paths: always on the local one, and on the federated one unless that provider sets `allow_admin: true`. So setting `auth.default_role: admin` for an IdP you trust cannot also hand admin to whoever posts `/auth/register` first. An invite is not clamped locally — naming a role for one specific account is a direct decision — but an invite consumed *through SSO* still passes the provider's ceiling.
 
-> **Upgrading:** `auth.oidc_default_role` is **not read**. If your config still uses it, rename it to `auth.default_role` — otherwise the key is ignored and new self-registered accounts fall back to `member`, with nothing in the logs to say so. The API reads only the new name too: `GET /api/v1/config/auth` returns only `default_role`, and a `PATCH` naming `oidc_default_role` is ignored as an unknown field.
+> **Upgrading from before 3.0.0:** this key was called `auth.oidc_default_role`, and the old name is not read — see [Upgrading](Upgrading#authoidc_default_role-is-now-authdefault_role).
 
 Invites: `POST /api/v1/auth/invites` returns the raw token **once**, and answers `403` while `registration_mode` is `disabled`. It takes a `ttl` as a Go duration string (default `168h`) and answers `422` to one it cannot parse; the Invites card offers 1, 3, 7 and 30 days. The SPA fetches `GET /auth/invite/{token}` to prefill the form; that lookup deliberately skips the email match so the page can render, while `RegisterWithInvite` enforces the binding atomically inside a transaction at submit time. Registration failures are mapped to user-safe messages — raw service errors are logged, never returned.
 
@@ -280,12 +280,12 @@ sequenceDiagram
   participant S as Streamline
   participant I as Identity provider
 
-  B->>S: GET /auth/oidc/{name}/start
+  B->>S: GET /auth/oidc/{id}/start
   S-->>B: Set _oidc_* cookies, redirect to IdP
   B->>I: Authorization request (PKCE, state, nonce)
   I-->>B: User authenticates
   I-->>B: Redirect to callback (code, state)
-  B->>S: GET /auth/oidc/{name}/callback
+  B->>S: GET /auth/oidc/{id}/callback
   S->>I: Exchange code for tokens (PKCE verifier)
   I-->>S: ID token + claims
   S->>S: Verify state/nonce, link or create account
@@ -295,10 +295,19 @@ sequenceDiagram
 Redirect URI:
 
 ```
-<scheme>://<host you reached Streamline on>/auth/oidc/<name>/callback
+<scheme>://<host you reached Streamline on>/auth/oidc/<id>/callback
 ```
 
-Register that exact URI at your IdP, using the `name` you configured.
+Register that exact URI at your IdP. `<id>` is the provider's `id`. `label` is the text of its sign-in button, and defaults to the `id`:
+
+```yaml
+auth:
+  oidc:
+    - id: keycloak      # a-z, 0-9, _ and -; the callback URL and linked accounts use it
+      label: Keycloak   # shows "Continue with Keycloak"
+```
+
+`name` is the former spelling of `id` and is still read when `id` is absent, as written and with no character restriction, so a config that names its providers keeps its callback URLs and linked accounts. Renaming `name: keycloak` to `id: keycloak` changes nothing; setting both is allowed only when they are equal. Changing the `id` changes the callback URL to register and leaves the accounts linked under the old one unreachable. Two providers may not share an `id`.
 
 > The redirect URI is derived per-request from the host you connect on, so multi-domain SSO works without extra config — register each domain's callback at the IdP. `STREAMLINE_PUBLIC_URL` does not change it.
 

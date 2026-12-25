@@ -191,7 +191,7 @@ Each of the three search scopes filters the indexer's answer to its own scope �
 | `GET` | `/music/search?query=` | Search MusicBrainz for artists; each hit carries `already_added`, `library_id`, `genre`, `area`, `since`. `429` (`code: rate_limited`, `Retry-After`) when MusicBrainz is limiting, `502` (`code: provider_unavailable`) when it cannot answer | Authenticated |
 | `GET` | `/music/search/releases?query=&limit=` | Search MusicBrainz release groups by title or artist (2 to 200 characters, `limit` 1 to 20, `400` outside); each hit carries `mbid`, `title`, `artist`, `artist_mbid`, `year`, `type` and `already_added`. Memoised for 10 minutes. `429` (`code: rate_limited`) when MusicBrainz limits, `502` (`code: provider_unavailable`) when it cannot answer | Authenticated |
 | `GET` | `/music/search/{mbid}` | The hit fields and the detail of one MusicBrainz artist: `overview` (`?lang=en\|fr`, English when that language has no article), `genres`, current `members`, `releases` | Authenticated |
-| `GET` | `/music/artists` | Paginated list (`?page=`, `?limit=` 1-100, `?status=wanted\|downloading\|available`, `?monitored=monitored\|unmonitored`, `?genre=` as `/music/artists/counts` lists it, `?query=` accent-folded over name, sort name, genre and album titles, `?sort=recent\|name`, `?order=`); items carry their albums as tiles with no tracks; `?with_total=false` skips counting the matches and leaves `total` out | Authenticated |
+| `GET` | `/music/artists` | Paginated list (`?page=`, `?limit=` 1-100, `?status=wanted\|downloading\|available`, `?monitored=monitored\|unmonitored`, `?genre=` as `/music/artists/counts` lists it, `?query=` accent-folded over name, sort name, aliases, genre and album titles and aliases, `?sort=recent\|name`, `?order=`); items carry their albums as tiles with no tracks; `?with_total=false` skips counting the matches and leaves `total` out | Authenticated |
 | `GET` | `/music/artists/counts` | Faceted counts for the list's toolbar: each facet is counted with the other facets' filters applied, status and monitoring with their own `*_total` row; `genres` and `letters` (artists per letter under every filter) alongside; with no parameters, the whole library | Authenticated |
 | `POST` | `/music/artists` | Add an artist by `mbid` (`monitor` defaults to `all`, optional `quality_profile`); `409` if already added, `422` for an unknown profile or policy, `429` when MusicBrainz is limiting, `502` (`code: provider_unavailable`) when it cannot answer | Member |
 | `GET` | `/music/artists/{id}` | Fetch an artist with its discography: members, and every album with tracks, credits and personnel (a track's `artists` and `writers` come from `GET /music/artists/{id}/track-credits` or `GET /music/albums/{id}`) (`?lang=en\|fr` picks the overview) | Authenticated |
@@ -209,11 +209,12 @@ Each of the three search scopes filters the indexer's answer to its own scope �
 | `GET` | `/music/albums` | Albums whose title holds `?query=` (accent-, case- and punctuation-folded), each with its artist's id and name; the exact title first, then titles starting with the query, then the rest, and within each the ones holding a file first, then monitored, then newest (`?limit=` 1-100, `?offset=`; no total, since only the search surfaces list them; `?type=` keeps only those release types, repeated for several, `400` for an unknown one) | Authenticated |
 | `GET` | `/music/tracks` | Tracks whose title holds `?query=` (accent-, case- and punctuation-folded), each with its album's id, title and type and its artist's id and name; the exact title first, then titles starting with the query, then the rest, and within each the ones holding a file first, then those of a monitored album, then the newest album (`?limit=` 1-100, `?offset=`; no total, since only the search surfaces list them) | Authenticated |
 | `GET` | `/music/albums/{id}` | Fetch an album with its tracks, credits and personnel (the object an artist detail embeds) | Authenticated |
-| `PATCH` | `/music/albums/{id}` | Update `monitored`; never changes the artist's policy, and `/music/monitored-types/apply` leaves the album alone afterwards until the artist's `monitor` is next changed. Also the album's tag settings: `tags_managed`, and `tag_overrides` (tag name to values, written over the library's tags in every file; an empty list removes the tag; `422` for a key that is not a tag name); turning the first on, or sending the second, queues the album's files unless tagging is off | Member |
+| `PATCH` | `/music/albums/{id}` | Update `monitored` (monitoring the album monitors every one of its tracks); never changes the artist's policy, and `/music/monitored-types/apply` leaves the album alone afterwards until the artist's `monitor` is next changed. Also the album's tag settings: `tags_managed`, and `tag_overrides` (tag name to values, written over the library's tags in every file; an empty list removes the tag; `422` for a key that is not a tag name); turning the first on, or sending the second, queues the album's files unless tagging is off | Member |
+| `DELETE` | `/music/albums/{id}` | Remove an album MusicBrainz no longer has under its release group (a refresh recorded it removed or merged, or its release group now answers not found or as another one); `409 album_listed` for any other, which a refresh would add back. `?delete_files=true` also deletes its files from disk and its torrents with their data (`409 outside_root` when a file lies outside the music root, nothing deleted) | Member |
 | `GET` `PUT` | `/music/albums/{id}/editions` | The releases the album can follow, oldest first, with `current` (the one its tracks came from) and `chosen` (the one a person picked, empty when Streamline picks) / make it follow one: `{release_mbid}`, empty for the automatic pick. The tracks are fetched again before the `204`, and a track holding a file is kept even when the release does not list it; `422 code: edition_not_found` for a release outside the album. Both ask MusicBrainz: `429`, or `502` when it cannot answer | Member |
 | `GET` | `/music/albums/{id}/tags` | Read every file of the album and compare it, key by key, with what Streamline would write (`same`, `differs`, or `kept` for a key it leaves alone), in the format's own keys; with the file's writer state, the album's and track's overrides, and the instance's mode | Member |
 | `POST` | `/music/albums/{id}/tags/apply` | Rewrite every file of the album now, managed or not (`202 {queued}`; a file a torrent still holds waits); `409 code: music_tags_off` when tagging is off | Member |
-| `PATCH` | `/music/tracks/{id}` | Replace the track's `tag_overrides`, written over the album's and the library's tags for its files (`204`) | Member |
+| `PATCH` | `/music/tracks/{id}` | `tag_overrides` replaces the track's own tags, written over the album's and the library's tags for its files. `monitored` monitors or stops monitoring the track: a track of an unmonitored album monitors the album with that track alone, and stopping the album's last monitored track stops monitoring the album; the album's status moves between `wanted`, `failed` and `available` to match. Either field or both, `422` with neither; `204` | Member |
 | `POST` | `/music/albums/{id}/search` | Search the indexers for one album; plain search results, ranked, with the releases the profile rejects, and those whose name reads as another album or artist, kept at the end flagged `rejected` and `reject_reason` | Member |
 | `POST` | `/music/albums/{id}/release-files` | List a search item's files before grabbing it: the body is the item, unchanged. Fetches the `.torrent` from its indexer (one request) and answers each file with the `track_id` its name points at, and every track of the album with `has_file` and `in_release`. Matched by name, where the import matches by tags, so a preview. `422 code: files_unavailable` for a magnet whose file list could not be fetched from its peers (the built-in engine and Deluge ask them, for up to 30 seconds; qBittorrent and Transmission cannot), `torrent_unreadable` when the indexer does not hand the `.torrent` over | Member |
 | `POST` | `/music/albums/{id}/upload/preview` | Preview an upload before sending it: the body is `{files: [{path, size}]}` (at most 5000). Answers like `release-files`: each file with the `track_id` its name points at, and every track with `has_file` and `in_release`. `tracks_pending: true` and no per-track match for an album not hydrated yet. Matched by name, where the import matches by tags. Answers what the upload would refuse before anything is sent: `409 upload_conflict`, `422 no_space`, `422 upload_rejected` | Member |
@@ -221,7 +222,7 @@ Each of the three search scopes filters the indexer's answer to its own scope �
 | `POST` | `/music/albums/{id}/upload` · `/music/tracks/{id}/upload` · `/music/artists/{id}/upload` | Upload files, `multipart/form-data` with one `file` part per file (its filename the path relative to the folder). Query: `replace_existing`, `title` (default `Upload`). A track takes exactly one audio file and needs `replace_existing` when it already has one. `202 {record_id}`, with `skipped_folders` for an artist; `409 upload_conflict`, `422 upload_rejected`, `422 no_space`. See [Uploading files](Uploading-files) | Member |
 | `POST` | `/music/albums/{id}/grab` | Grab a chosen release: an item of a search, unchanged. Without `replace_existing` the import fills only the tracks that have no file and leaves the others in place; with it, the tracks the release covers are replaced once the new files are verified. `202` with no body | Member |
 | `POST` | `/music/albums/{id}/search-now` · `/music/tracks/{id}/search-now` | Run one search-and-grab pass for the album (a track searches its album). `202`; a no-op for an album that is not wanted (available, failed or already downloading) or is upcoming | Member |
-| `DELETE` | `/music/tracks/{id}/file` | Delete the track's files from disk and the library, and put an available album back to wanted; `409` when a path is outside the music root | Member |
+| `DELETE` | `/music/tracks/{id}/file` | Delete the track's files from disk and the library, and put an available album back to wanted when the track is monitored; `409` when a path is outside the music root | Member |
 | `GET` `POST` | `/music/quality-profiles` | List / create music quality profiles | Authenticated / 🔒 Admin |
 | `PUT` `DELETE` | `/music/quality-profiles/{name}` | Update / delete a music quality profile | 🔒 Admin |
 | `POST` | `/music/quality-profiles/{name}/default` | Make this the default music profile; the way out of the `409` a delete of the default answers | 🔒 Admin |
@@ -315,7 +316,7 @@ Two sources, two shapes of gap:
 
 `birthday` and `deathday` are the provider's own strings, normally `YYYY-MM-DD`. They are not `date`-typed: both providers return partial and malformed values ("1984", ""), and they are passed through as given rather than dropped.
 
-The fetch happens **once per person, ever**. An actor credited on thirty titles costs one provider call, not thirty, and the pass runs after the title's write has committed, so it can never fail an add or a refresh. A lookup that errors leaves the person unenriched and the next metadata refresh of a title crediting them retries — which is why a person can be listed with none of these fields for a while.
+The fetch happens **once per person, ever**. An actor credited on thirty titles costs one provider call, not thirty, and the pass runs after the title's write has committed, so it can never fail an add or a refresh; after an add it runs in the background, once the add has answered. A lookup that errors leaves the person unenriched and the next metadata refresh of a title crediting them retries — which is why a person can be listed with none of these fields for a while.
 
 ```jsonc
 // GET /api/v1/people/42
@@ -343,8 +344,12 @@ The `cast` array on a stored movie or series (`GET /movies/{id}`, `GET /series/{
 | Method | Path | What it does | Auth |
 | --- | --- | --- | --- |
 | `GET` | `/activity` | Event feed (movies, episodes, series, artists, albums, books and book series; filter with `?movie_id=`, `?series_id=`, `?artist_id=`, `?book_id=` or `?book_series_id=` — a series, artist or book series also matches its episodes', albums' or volumes' events; also `?type=`, `?since=` and `?before=`) | Authenticated |
-| `GET` | `/activity/queue` · `/activity/history` | Queue and history views (history is cursor-paged and carries `total`, every terminal record). Each entry names what it is for: `movie`, `episode` (show + season/episode), `album` (with its artist), `track` (beside its `album`, for an upload to one track), `artist` (a discography pack, with the number of albums it covers) or `book` (with the slot it fills and, for a volume, its series); `movie` is always present and is an empty placeholder on every non-movie record. `torrent_hash` is the record's lower-case info hash in its `download_client`, absent when it has none; under the built-in client it is the key of `/torrents/{hash}` | Authenticated |
-| `DELETE` | `/activity/queue/{id}` · `/activity/history/{id}` | Remove a queue or history entry | 🔒 Admin |
+| `GET` | `/activity/queue` · `/activity/history` | Queue and history views. A queue entry carries `idle_seconds` (how long it has received nothing), `can_replace`, and for a stalled one `next_step` (`replace`, `refuse`, `search_again`, `stays`, `unmarked`, `old_client`, `other_download`, `client_hold`, `limit`) with `next_step_at`, or for `client_hold` `next_step_release`; a history entry `replaced_by` (history is cursor-paged and carries `total`, every terminal record). Each entry names what it is for: `movie`, `episode` (show + season/episode of the one episode the record is filed under, and `scope`: `episode`, `season` or `series`, what the download covers; absent on a record made before the field existed), `album` (with its artist), `track` (beside its `album`, for an upload to one track), `artist` (a discography pack, with the number of albums it covers) or `book` (with the slot it fills and, for a volume, its series); `movie` is always present and is an empty placeholder on every non-movie record. `torrent_hash` is the record's lower-case info hash in its `download_client`, absent when it has none; under the built-in client it is the key of `/torrents/{hash}` | Authenticated |
+| `DELETE` | `/activity/queue/{id}` · `/activity/history/{id}` | Remove a queue or history entry. `?blocklist=true` on a queue entry also blocks its release for the title; removing the history entry of a blocked release allows it again | 🔒 Admin |
+| `POST` | `/activity/queue/{id}/replace` | Replace a download with the best other release, whoever picked it, and block the current one. `200 {id, title}` once the client took the new one; on any error nothing changed: `422` `code: no_other_release` or `grab_rejected`, `409` `code: not_replaceable`, `replace_busy` or `still_downloading`, `502`/`504` `code: indexers_unavailable`. Takes as long as the indexers do | 🔒 Admin |
+| `GET` | `/activity/blocklist` | The blocked releases, newest first (`page`, `limit` 1–100, `total`): history entries with `blocked_at` and `blocked_reason` (`held`, `by_hand`, `unusable`, `stalled`) | Authenticated |
+| `POST` | `/activity/history/{id}/block` | Block a finished or failed download's release for its title (`409` when it is blocked already, or was an upload) | 🔒 Admin |
+| `DELETE` | `/activity/blocklist/{id}` | Allow a blocked release again; its history entry stays (`404` when it is not blocked) | 🔒 Admin |
 | `POST` | `/activity/queue/{id}/pause` · `/resume` · `/activity/history/clear-completed` | Pause/resume a download, or clear completed history (a record whose torrent a client still seeds is kept; `503` and nothing cleared when a client cannot be listed) | 🔒 Admin |
 | `GET` | `/activity/pending` | List adoption proposals (`page`, `limit` 1–100, default 50; `total` counts them all) | Authenticated |
 | `GET` | `/activity/pending/{id}/preview` | What importing a series proposal would do, file by file (`409` for any other, `422` `code: connection_failed` when its download client cannot list the files) | Authenticated |
@@ -353,10 +358,10 @@ The `cast` array on a stored movie or series (`GET /movies/{id}`, `GET /series/{
 | `DELETE` | `/activity/pending/{id}` | Forget a proposal so its torrent can be adopted again | 🔒 Admin |
 | `POST` | `/downloads/{id}/resolve` | Release a held download (see [Resolving a held download](#resolving-a-held-download)) | 🔒 Admin |
 | `GET` | `/downloads/{id}/track-plan` · `/folder-plan` | A held album's files, each with the track it would most likely fill / a held discography pack's folders, each with the album it names. `409` for a record that is not held or not of that kind | 🔒 Admin |
-| `POST` | `/activity/history/{id}/retry` | Re-run a failed import — clears the attempt counter and re-queues the record (409 unless it failed) | 🔒 Admin |
+| `POST` | `/activity/history/{id}/retry` | Re-run a failed import — clears the attempt counter and re-queues the record (`409` when its release is blocked, and unless it failed and its files are still there: `retryable` on the history entry) | 🔒 Admin |
 | `GET` | `/metadata-changes` | Provider changes a refresh left for you (`media=music\|series\|movies\|books`, `kind`, `page`, `limit` 1–100); each names its item (`owner`) and what changed (`details`) | 🔒 Admin |
 | `GET` | `/metadata-changes/counts` | Pending changes by media and by kind | 🔒 Admin |
-| `POST` | `/metadata-changes/{id}/follow` | Apply the provider's change; `409 not_followable` for an item the provider removed, `409 change_conflict` when it cannot be applied as it stands; a book's change answers `404` when Hardcover no longer has the book, and `429` or `503` as the other Hardcover calls, staying listed to follow again | 🔒 Admin |
+| `POST` | `/metadata-changes/{id}/follow` | Apply the provider's change; `409 not_followable` for an item the provider removed, `409 change_conflict` when it cannot be applied as it stands; a book's change answers `404` when Hardcover no longer has the book, and `429` or `503` as the other Hardcover calls, staying listed to follow again. `?delete_files=true` on a `tracks_unlisted` change removes the tracks' files from disk too (`409 outside_root` when one lies outside the music root, nothing deleted; `422 delete_files_unsupported` on any other kind) | 🔒 Admin |
 | `POST` | `/metadata-changes/{id}/keep` | Keep the item as it is; the same change is not asked again | 🔒 Admin |
 
 ### Requests
@@ -379,8 +384,8 @@ The `cast` array on a stored movie or series (`GET /movies/{id}`, `GET /series/{
 | `DELETE` | `/{resource}/{name}` | Delete by name | 🔒 Admin |
 | `PUT` | `/indexers/{name}` · `/download-clients/{name}` · `/quality-profiles/{name}` · `/custom-formats/{name}` | Replace | 🔒 Admin |
 | `PATCH` | `/media-servers/{name}` | Update | 🔒 Admin |
-| `POST` | `/indexers/test` · `/download-clients/test` · `/media-servers/test` | Test an unsaved config | 🔒 Admin |
-| `POST` | `/indexers/{name}/test` · `/download-clients/{name}/test` · `/media-servers/{name}/test` | Test a saved one | 🔒 Admin |
+| `POST` | `/indexers/test` · `/download-clients/test` · `/media-servers/test` | Test an unsaved config. A download client answers `200` with a JSON object, see below | 🔒 Admin |
+| `POST` | `/indexers/{name}/test` · `/download-clients/{name}/test` · `/media-servers/{name}/test` | Test a saved one. Same answer | 🔒 Admin |
 | `POST` | `/custom-formats/test` | Evaluate a draft condition set against a sample release | 🔒 Admin |
 | `POST` | `/media-servers/discover` | List libraries/sections for a draft (body carries the token) | 🔒 Admin |
 | `POST` | `/media-servers/{name}/discover` | Same, for a saved server, using its stored token | 🔒 Admin |
@@ -389,6 +394,12 @@ The `cast` array on a stored movie or series (`GET /movies/{id}`, `GET /series/{
 | `POST` | `/indexers/{name}/captcha` · `/indexers/{name}/login` | Load a built-in indexer's login captcha (`204` when none is shown), then log it in with `{token, answer}` — or log in straight away with no body | 🔒 Admin |
 | `GET` | `/cardigann/updates` | Definition updates held for approval, each with its diff | 🔒 Admin |
 | `POST` | `/cardigann/updates/{file}/approve` · `/reject` | Pin the indexers a held update is for to its commit, or keep the version they have. Approving answers `403` on a read-only configuration: set the update's `commit` as their `cardigann.commit` in the file instead | 🔒 Admin |
+
+A download client test that succeeds answers `{}`, or a `warning` when the connection works but new downloads would not be imported from where the client saves them (qBittorrent only). `code` is `manual_management`, `category_no_path`, `folder_unreachable` or `outside_allowed_roots`:
+
+```json
+{"warning": {"code": "manual_management", "client_path": "/downloads", "mapped_path": "/downloads", "download_path": "/data/torrents"}}
+```
 
 A built-in indexer (`protocol: cardigann`) is created with `definition` and `settings` instead of host, port and API key; Streamline pins it to the catalog's version of the definition (`definition_commit` in the response names the commit). Its secret settings never come back: the response lists their names under `secrets_set`, and an update that leaves one empty keeps it, unless it moves the indexer to another site or proxy (`422` `code: secret_required`). Changing its definition, site, proxy or settings retires its tracker session, so the next search logs in with what was saved.
 
@@ -400,7 +411,7 @@ Built-in custom formats are listed alongside user-defined ones (`builtin: true`)
 
 | Method | Path | What it does | Auth |
 | --- | --- | --- | --- |
-| `GET` | `/torrents` · `/torrents/{hash}` | List / fetch a torrent (files, trackers, peers). The list also carries `pending_removals`: removed torrents whose files could not be deleted yet, each with its path and the last error. Every `/torrents` endpoint answers `404` without a built-in client | 🔒 Admin |
+| `GET` | `/torrents` · `/torrents/{hash}` | List / fetch a torrent (files, trackers, peers). The list also carries `pending_removals`: removed torrents whose files could not be deleted yet, each with its path and the last error. While the engine loads its torrents back after a start the list also carries `restoring` (`done`, `total`) and every item has the status `restoring`, with `size`, the speeds and the peer counts at 0; the field is absent afterwards. Meanwhile every other `/torrents` request about a torrent, and an add, waits for the restore to end before it answers. Every `/torrents` endpoint answers `404` without a built-in client | 🔒 Admin |
 | `POST` | `/torrents` | Add a torrent by magnet link or base64 `.torrent` (body cap 24 MiB, `413` past it) | 🔒 Admin |
 | `DELETE` | `/torrents/{hash}` | Remove a torrent, with its data under `?delete_files=true` (`409` `code: files_unknown` for a torrent whose metadata was never fetched, which is left in place). Also drops the download record tracking it and puts its media back to wanted at once, without waiting for the monitor's orphan sweep; `?blocklist=true` keeps the record, rejected, so the automatic searches skip that release for the title | 🔒 Admin |
 | `POST` | `/torrents/{hash}/pause` · `/resume` | Pause / resume | 🔒 Admin |
@@ -422,6 +433,7 @@ All four answer `409` while `transcoding.enabled` is false.
 | Method | Path | What it does | Auth |
 | --- | --- | --- | --- |
 | `GET` | `/library/recent?limit=` | What landed in the library, newest first (`limit` 1–100, default 24): one `items` entry per import of a movie (`resolution`), a show (`addition`, the episodes it added), an album (`artist_id`, `artist_name`, `release_type`, `tracks`, and `track_title` when the import placed exactly one) or one format of a book (`author`, `book_kind`, `format`, and `series_id`/`volume` for a volume). An import is a title's files that landed within an hour of the newest of them; `at` is that newest file's import time. Bulk-import adoptions count | Authenticated |
+| `GET` | `/library/summary` | What each library holds, wants and has on its way: `total`, `available`, `downloading` and `wanted` for `movies`, `series` (in episodes, plus `shows`), `music` (in releases that are out, plus `artists`) and `books` (in shelf titles, plus `books` and `series`). The figures follow the list endpoints; a release several artists share counts once | Authenticated |
 | `GET` `POST` | `/library/imports` | List / start an import scan | 🔒 Admin |
 | `GET` `DELETE` | `/library/imports/{id}` | Fetch / delete a scan | 🔒 Admin |
 | `POST` | `/library/imports/{id}/cancel` · `/commit` | Cancel or commit a scan. A music commit takes an optional `{"write_tags": bool}` (default off: without it the adopted files are left exactly as they are) | 🔒 Admin |
@@ -481,7 +493,7 @@ An extension serves its own routes beside these: `/api/v1/extensions/{name}/card
 | `GET` | `/schedules` · `/schedules/{name}` | List / fetch a schedule | 🔒 Admin |
 | `GET` | `/schedules/events` | Server-sent events: the full list on connect and on every change (see [Scheduled Jobs](Scheduled-Jobs#live-updates)) | 🔒 Admin |
 | `PATCH` | `/schedules/{name}` | Set a schedule's interval; `404` for a job whose interval is set in the config file only (see [Scheduled Jobs](Scheduled-Jobs)), `403` for a system job, `422` under `10s` | 🔒 Admin |
-| `POST` | `/schedules/{name}/pause` · `/resume` · `/run` | Pause, resume, or run a schedule now; `409` when it is already paused, not paused or already running, `403` for a system job | 🔒 Admin |
+| `POST` | `/schedules/{name}/pause` · `/resume` · `/run` | Pause, resume, or run a schedule now; `409` when it is already paused, not paused or already running; run also answers `409` with `code: scheduler_starting` on every job while the [jobs that run once](Scheduled-Jobs#jobs-that-run-once) are still running at startup, and with `code: scheduler_stopping` once Streamline is shutting down; `403` for a system job | 🔒 Admin |
 | `GET` | `/system/info` | Server info | 🔒 Admin |
 | `GET` | `/stats` | The stats page: what the library holds, how the pipeline filled it, who asked for what, over `range=7d`, `30d` or `90d` | 🔒 Admin |
 
@@ -499,7 +511,7 @@ An extension serves its own routes beside these: `/api/v1/extensions/{name}/card
 | `POST` | `/auth/login` · `/auth/register` | Cookie-based, `204` on success; a JSON body is required (`415` otherwise) | None |
 | `POST` | `/auth/logout` | Revoke the session and clear its cookie, `204` | Session |
 | `GET` | `/auth/config` · `/auth/invite/{token}` | Pre-auth SPA bootstrap | None |
-| `GET` | `/auth/oidc/{name}/start` · `/callback` | The OIDC flow | None |
+| `GET` | `/auth/oidc/{id}/start` · `/callback` | The OIDC flow | None |
 | `GET` | `/posters/{kind}/{id}/poster.jpg` | Poster proxy; `kind` is `movies`, `tvshows`, `artists`, `albums`, `books`, `authors` or `people` | Session |
 | `GET` | `/posters/lookup/{kind}/{key}/poster.jpg` | Art for a title that is not in the library yet: `kind` is `artists` or `albums` (a MusicBrainz id, a release-group id for albums) or `books` (a Hardcover book id). The server fetches it from a source it remembered while serving the lookup, so a tile listed before a restart answers `404` until its search runs again | Session |
 | `POST` | `/settings/media-servers/plex/pin` | Start a Plex sign-in: `flow_id`, `auth_url` to open and `client_id` | 🔒 Admin session |
@@ -545,9 +557,9 @@ It describes the file's **main** video track and its first audio track. Embedded
 
 **`ffmpeg_warn`** on `GET /system/info` is `true` when `ffmpeg.enabled` is true but ffprobe wasn't found on this process — a misconfigured `ffmpeg.path` or a custom build missing the binaries. The key is absent when `ffmpeg.enabled` is false; the operator opted out, so it's not a warning.
 
-**`library_offline`** on `GET /system/info` lists the library roots that look gone, each with `root`, `path`, `tracked` and `reason` (`path_missing`, `path_empty` or `files_missing`), and is absent while every root is online. The header pill turns degraded. See [A library root is offline](Troubleshooting#a-library-root-is-offline).
+**`library_offline`** on `GET /system/info` lists the library roots that look gone, each with `root`, `path`, `tracked` and `reason` (`path_missing`, `path_empty` or `files_missing`), and is absent while every root is online. The health pill turns red. See [A library root is offline](Troubleshooting#a-library-root-is-offline).
 
-**`hardcover_auth_warn`** on `GET /system/info` is `true` when Hardcover's most recent answer was HTTP 401, which means the configured token was rejected or has expired. The header pill turns amber and Settings → General shows a notice; the flag clears on the next successful Hardcover call. Absent when no 401 is outstanding.
+**`hardcover_auth_warn`** on `GET /system/info` is `true` when Hardcover's most recent answer was HTTP 401, which means the configured token was rejected or has expired. The health pill lists it under **Needs attention** and Settings → General shows a notice; the flag clears on the next successful Hardcover call. Absent when no 401 is outstanding.
 
 **`GET`/`PATCH /config/ffmpeg`** (admin) reads and edits the runtime config:
 
@@ -617,7 +629,7 @@ Background re-encoding of imported files, driven by the `transcode` block on a [
 
 Both answer `409` for a job in the wrong state, **and there is no `404`**: each is a single conditional update, so an id naming no job at all is indistinguishable from one that has already finished.
 
-**`POST /transcoding/scan`** (202) walks the library, re-probes every file whose profile carries a `transcode` block (files already transcoded, and those with a rejected job, left out), and queues the non-compliant ones. It returns as soon as the scan is dispatched — there is no scan-status endpoint; watch the queue. `409` while a scan is already running, and `409` with `code: worker_unavailable` when the worker could not run the jobs anyway (`ffmpeg.enabled: false`, or the ffmpeg binary not found in this process) rather than queueing work nothing would drain — the code is how a client tells the two refusals apart.
+**`POST /transcoding/scan`** (202) walks the library, re-probes every file whose profile carries a `transcode` block (files already transcoded, and those with a rejected job, left out), and queues the non-compliant ones. It returns as soon as the scan is dispatched — there is no scan-status endpoint; watch the queue. `409` while a scan is already running, and `409` with `code: worker_unavailable` when the worker could not run the jobs anyway (`ffmpeg.enabled: false`, or the ffmpeg or ffprobe binary not found in this process) rather than queueing work nothing would drain — the code is how a client tells the two refusals apart.
 
 **`transcoded_at` and `size_before`** appear on `MediaFile` and flat on `Episode` once a file has been re-encoded — `size` names the file as it is now, so the pair is what renders "35 GB → 12 GB". Both are absent for a file that has never been transcoded. The file's [`media_info`](#media-probe) is rewritten in the same update, from the probe the worker took to verify the encode — so it describes the new bytes right away rather than going missing until the backfill catches up.
 
@@ -719,11 +731,14 @@ Full mental model, condition types and the built-in format library: [Quality Pro
   "matched_formats": ["remux", "hdr"],
   "indexer": "my-tracker",
   "indexer_private": true,
-  "previously_grabbed_at": "2026-09-20T18:04:11Z"
+  "previously_grabbed_at": "2026-09-20T18:04:11Z",
+  "blocked_at": "2026-09-21T07:12:40Z"
 }
 ```
 
 </details>
+
+`blocked_at` is there only when the release is [blocked](Activity-and-Calendar#blocked-releases) for the title: the automatic searches skip it, a grab of it still works.
 
 Results are sorted `score` descending, ties broken by seeders — not by seeders alone. `rejected: true` releases (resolution outside the profile band, or score below `min_score`) are still returned with a `reject_reason`, so an operator can grab one deliberately; `score`/`rejected`/`reject_reason`/`matched_formats` are all ignored if sent back on a grab request body.
 
@@ -843,6 +858,9 @@ Every other hold needs a decision:
 # Import it anyway — verification is skipped on the re-run
 api -X POST -d '{"action":"import"}' "$SL/api/v1/downloads/42/resolve"
 
+# Check it again: imported if it now passes, else held with fresh reasons
+api -X POST -d '{"action":"reverify"}' "$SL/api/v1/downloads/42/resolve"
+
 # Bin it and search again for a replacement
 api -X POST -d '{"action":"regrab"}' "$SL/api/v1/downloads/42/resolve"
 
@@ -863,14 +881,21 @@ search. Both mark the release **rejected**: the missing searches and the RSS
 feeds skip it for that title from then on — matched by info hash, or by title
 when either side has none — so a `regrab` takes the next-best release instead
 of the same one. A manual search still lists it and a manual grab still takes
-it. The rejection lasts as long as the history entry: retrying it
-(`POST /activity/history/{id}/retry`) or deleting it
-(`DELETE /activity/history/{id}`) lets the release be grabbed again, and the
-failed-record cleanup leaves rejected entries alone. Admin only. `204` on
-success, `400` for an action other than the three above, `409` when the record
-exists but is not held. A held record also answers `409` to the queue verbs
-(pause, resume, `DELETE /activity/queue/{id}`) — its download is finished, so
-resolving is the only action it accepts.
+it, with `blocked_at` on the result. The release is then listed by
+`GET /activity/blocklist`; `DELETE /activity/blocklist/{id}` or deleting the
+history entry lets it be grabbed again, and the automatic history cleanup
+leaves blocked entries alone. A blocked entry cannot be retried. Admin only. `204` on
+success, `400` for an action other than the four above or a `reverify` carrying
+assignments, `409` when the record exists but is not held, `409` on `import` or
+`reverify` for a location hold, and `409` on `reverify` when its files are gone
+or when a check it failed needs ffprobe and ffprobe is off or missing, or
+cannot read the file a `tier` or `bitrate` reason names. Every boot of a new
+version also re-verifies the holds an earlier version made, the same way, in
+the background, skipping location and `always_ask` holds, a replacing grab
+whose title holds a file now, and a movie or single-episode grab that replaces
+nothing while its movie or episode holds a file. A held record also answers `409` to the queue
+verbs (pause, resume, `DELETE /activity/queue/{id}`) — its download is
+finished, so resolving is the only action it accepts.
 
 ### Driving a bulk import from the API
 

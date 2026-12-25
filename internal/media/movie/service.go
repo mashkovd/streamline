@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/datahearth/streamline/ent"
@@ -18,8 +19,11 @@ import (
 	"github.com/datahearth/streamline/internal/download"
 	"github.com/datahearth/streamline/internal/events"
 	"github.com/datahearth/streamline/internal/library"
+	"github.com/datahearth/streamline/internal/library/removal"
+	"github.com/datahearth/streamline/internal/media/background"
 	"github.com/datahearth/streamline/internal/mediaserver"
 	"github.com/datahearth/streamline/internal/metadata"
+	"github.com/datahearth/streamline/internal/observability"
 	"github.com/datahearth/streamline/internal/otelx"
 	"github.com/datahearth/streamline/internal/posters"
 	"github.com/datahearth/streamline/internal/scheduler"
@@ -104,7 +108,8 @@ type Manager interface {
 
 // DeleteOptions controls Delete behaviour.
 type DeleteOptions struct {
-	// DeleteFiles removes attached media_files from disk before the row delete.
+	// DeleteFiles also removes the movie's files and torrents, in the
+	// background once the row is deleted.
 	DeleteFiles bool
 }
 
@@ -182,6 +187,12 @@ type Service struct {
 	posters  posters.Manager
 	download download.Downloader
 	ms       mediaserver.Refresher
+	removals removal.Starter
+
+	background background.Group
+	// enrichQueue runs the person enrichment passes an add starts one at a
+	// time.
+	enrichQueue sync.Mutex
 }
 
 func NewService(
@@ -190,6 +201,7 @@ func NewService(
 	posters posters.Manager,
 	dl download.Downloader,
 	ms mediaserver.Refresher,
+	removals removal.Starter,
 ) *Service {
 	return &Service{
 		db:       store,
@@ -197,7 +209,19 @@ func NewService(
 		posters:  posters,
 		download: dl,
 		ms:       ms,
+		removals: removals,
 	}
+}
+
+// StopBackground cancels the poster fetches and the person enrichment of an
+// add, which the service runs off its callers' goroutines, and waits for them
+// to return, so none of them lands after the caller's own teardown. A media
+// server refresh
+// (mediaserver.RefreshInBackground) is not part of it: it calls only the
+// Refresher, and starts nothing without one. The server never calls it: that
+// work lives as long as the process.
+func (s *Service) StopBackground() {
+	s.background.Stop()
 }
 
 func (s *Service) Add(
@@ -287,7 +311,7 @@ func (s *Service) add(
 	}
 
 	s.fetchPoster(ctx, m.ID, details.PosterPath)
-	s.enrichPeople(ctx, m.ID)
+	s.enrichPeopleInBackground(ctx, m.ID)
 
 	moviesAdded.Add(ctx, 1)
 	slog.InfoContext(ctx, "movie added", "title", m.Title, "tmdb_id", m.TmdbID)
@@ -527,18 +551,18 @@ func (s *Service) fetchPoster(ctx context.Context, id uint32, posterPath string)
 	if posterPath == "" || s.posters == nil {
 		return
 	}
-	bg := context.WithoutCancel(ctx)
 	// One cached size serves every render, so it is sized for the largest sharp
 	// one: the detail hero's 260px column at DPR 3 = 780px. The two full-bleed
 	// backdrops are blur-md, so they do not raise the bar. "original" is ~1.9 MB
 	// against w780's ~360 KB, and the cards only ever needed ~400px.
 	src := metadata.PosterURL(posterPath, "w780")
-	go func() {
+	s.background.Start(context.WithoutCancel(ctx), func(bg context.Context) {
+		defer observability.RecoverPanic(bg, "movie.fetch_poster", nil)
 		if err := s.posters.Follow(bg, "movies", id, src); err != nil {
 			slog.WarnContext(bg, "poster fetch failed",
 				"movie.id", id, "error", err)
 		}
-	}()
+	})
 }
 
 // Reidentify points the row at a different TMDB title and refreshes its
@@ -839,49 +863,32 @@ func (s *Service) Delete(
 	)
 	defer span.End()
 
-	var torrents []db.TorrentRef
+	var stat db.FileStat
 	if opts.DeleteFiles {
-		// Before DeleteMovie: the records name no movie after it.
-		torrents = s.download.TitleTorrents(ctx, db.TitleMovie, id)
 		files, err := s.db.ListMediaFilesByMovieID(ctx, id)
 		if err != nil {
 			return otelx.RecordSpanError(span,
 				fmt.Errorf("list media_files: %w", err))
 		}
-		root := config.Get().Library.MoviePath
-		var kept int
-		for _, f := range files {
-			if err := library.RemoveTrackedFile(ctx, f, root); err != nil {
-				kept++
-				// Error, not warn: the operator asked for the files and is
-				// about to be told the title was removed. A file that outlived
-				// the row it was reachable through is only findable from here,
-				// and a warn on a quiet instance was indistinguishable from
-				// the deletion having worked.
-				slog.ErrorContext(ctx, "movie file was not deleted from disk",
-					"movie.id", id, "path", f.Path, "error", err)
-			}
-		}
-		span.SetAttributes(
-			attribute.Int("files.requested", len(files)),
-			attribute.Int("files.kept", kept),
-		)
-		if len(files) > 0 {
-			removed := make([]string, 0, len(files))
-			for _, f := range files {
-				removed = append(removed, f.Path)
-			}
-			mediaserver.RefreshInBackground(ctx, s.ms, "movie", root, removed...)
+		span.SetAttributes(attribute.Int("files.requested", len(files)))
+		// From here on the delete goes through whatever becomes of the caller:
+		// measuring a long list of files on slow storage outlasts a client.
+		ctx = context.WithoutCancel(ctx)
+		stat, err = removal.Identify(ctx, removal.Files(db.RootMovies, files...))
+		if err != nil {
+			return otelx.RecordSpanError(span, err)
 		}
 	}
-	if err := s.db.DeleteMovie(ctx, id); err != nil {
+	if err := s.db.DeleteMovie(ctx, id, stat); err != nil {
 		if ent.IsNotFound(err) {
 			return otelx.RecordSpanError(span,
 				fmt.Errorf("movie %d not found", id))
 		}
 		return otelx.RecordSpanError(span, fmt.Errorf("delete movie: %w", err))
 	}
-	s.download.RemoveTitleTorrents(ctx, torrents)
+	if opts.DeleteFiles {
+		s.removals.Start(ctx)
+	}
 	if s.posters != nil {
 		if err := s.posters.Remove("movies", id); err != nil {
 			slog.WarnContext(ctx, "poster cache eviction failed",

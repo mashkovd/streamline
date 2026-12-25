@@ -16,6 +16,7 @@
 	} from "@lib/auth_api";
 	import { errorText } from "@lib/api";
 	import { m as i18n } from "@lib/paraglide/messages.js";
+	import { documentTitle } from "@lib/page-title.svelte";
 	import { loadPref, savePref } from "@lib/prefs";
 	import { email as emailSchema } from "@lib/schemas";
 	import TextField from "@components/forms/TextField.svelte";
@@ -31,7 +32,7 @@
 	// "/\evil.example" and "/<TAB>/evil.example" read as rooted paths and leave
 	// the site. URLSearchParams has already percent-decoded, so "%2F%5C" arrives
 	// here as "/\" too. Comparing the resolved origin catches all of them without
-	// enumerating any. /auth/* is rejected so a stale next=/auth/oidc/<name>/start
+	// enumerating any. /auth/* is rejected so a stale next=/auth/oidc/<id>/start
 	// can't bounce a local login straight back into the SSO flow.
 	const isSafeNext = (n: string) => {
 		try {
@@ -113,9 +114,9 @@
 	let hasSSO = $derived(providers.length > 0);
 	let title = i18n.auth_login_title();
 	let subtitle = i18n.auth_login_subtitle();
-</script>
 
-<svelte:head><title>{i18n.auth_login_page_title()}</title></svelte:head>
+	$effect(() => documentTitle.claim("/login", [i18n.auth_login_page_title()]));
+</script>
 
 {#snippet loginForm()}
 	<form
@@ -179,12 +180,12 @@
 			{#each providers as p, i}
 				<Button
 					variant={i === 0 ? "primary" : "secondary"}
-					href={oidcStartURL(p.name, nextParam)}
+					href={oidcStartURL(p.id, nextParam)}
 					target="_self"
 					class="h-11 w-full gap-3"
 				>
-					<BrandLogo name={p.name} size={20} />
-					{i18n.auth_continue_with_provider({ provider: p.name })}
+					<BrandLogo name={p.id} size={20} monochrome />
+					{i18n.auth_continue_with_provider({ provider: p.label })}
 				</Button>
 			{/each}
 		</div>

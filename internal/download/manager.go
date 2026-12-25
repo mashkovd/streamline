@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anacrolix/torrent/metainfo"
@@ -28,7 +29,6 @@ import (
 	"github.com/datahearth/streamline/ent/mediafile"
 	"github.com/datahearth/streamline/ent/movie"
 	"github.com/datahearth/streamline/ent/schema"
-	"github.com/datahearth/streamline/ent/tvshow"
 	"github.com/datahearth/streamline/internal/config"
 	"github.com/datahearth/streamline/internal/db"
 	"github.com/datahearth/streamline/internal/events"
@@ -283,8 +283,10 @@ type SelectionResolver interface {
 // Downloader is the consumer-facing surface used by HTTP handlers and the
 // scheduler. Implemented by the unexported download struct.
 type Downloader interface {
-	Test(ctx context.Context, p TestParams) error
-	TestByName(ctx context.Context, name string) error
+	// Test and TestByName report whether the client answers, with a warning
+	// when it does but its downloads would not be imported.
+	Test(ctx context.Context, p TestParams) (*SaveWarning, error)
+	TestByName(ctx context.Context, name string) (*SaveWarning, error)
 	Grab(
 		ctx context.Context,
 		result indexer.SearchResult,
@@ -328,12 +330,9 @@ type Downloader interface {
 		torrentHash string,
 		deleteFiles bool,
 	) error
-	// TitleTorrents lists the torrents held for a title that is about to be
-	// deleted with its files; RemoveTitleTorrents then removes them, with
-	// their data and in the background, sparing any another title's record
-	// still names.
-	TitleTorrents(ctx context.Context, kind db.TitleKind, id uint32) []db.TorrentRef
-	RemoveTitleTorrents(ctx context.Context, torrents []db.TorrentRef)
+	// RemoveOwedTorrents removes the torrents of titles deleted with their
+	// files, with their data, sparing any another title's record still names.
+	RemoveOwedTorrents(ctx context.Context) error
 	PurgeRecordForHash(ctx context.Context, torrentHash string) error
 	// RejectRecordForHash is PurgeRecordForHash for a removal that also says
 	// the release is not wanted: the record stays, rejected, so no automatic
@@ -355,7 +354,9 @@ type Downloader interface {
 	// SeedingTorrents is every torrent the enabled clients still list, which
 	// the music tag writer must not write through.
 	SeedingTorrents(ctx context.Context) SeedingSet
-	CancelQueueItem(ctx context.Context, recordID uint32) error
+	// CancelQueueItem cancels a download. With blocklist its record stays, as
+	// a rejected release the automatic picks skip for the title.
+	CancelQueueItem(ctx context.Context, recordID uint32, blocklist bool) error
 	PauseQueueItem(ctx context.Context, recordID uint32) error
 	ResumeQueueItem(ctx context.Context, recordID uint32) error
 	// ReleaseFiles lists the files of a release's .torrent without grabbing
@@ -423,6 +424,7 @@ type download struct {
 	reachable  sync.Map
 	gaugesOnce sync.Once
 
+	idle     idleTracker
 	grabbing hashLocks
 	rotateMu sync.Mutex
 
@@ -503,8 +505,11 @@ type QueueEntry struct {
 	PackAlbumIDs    []uint32
 	PackAlbumTitles []string
 	// Episode is set for TV download records (with season + show eager-loaded);
-	// nil for movie records. Drives the "<show> · SxxExx" row title.
-	Episode        *ent.Episode
+	// nil for movie records. With Scope it titles the row.
+	Episode *ent.Episode
+	// Scope mirrors download_record.scope: what a TV record covers, empty
+	// when the record carries none.
+	Scope          string
 	Indexer        string
 	DownloadClient string
 	// TorrentHash is the record's info hash in DownloadClient, empty when it
@@ -516,8 +521,19 @@ type QueueEntry struct {
 	Progress      float64
 	DownloadSpeed int64
 	ETA           int64
-	FailureReason string
-	CreatedAt     time.Time
+	// Idle is how long the download has gone without receiving anything, the
+	// time its client was not trying left out.
+	Idle time.Duration
+	// Replaceable is a download another release can take over from. NextStep
+	// is what will become of a stalled one on its own, and NextStepAt when,
+	// zero for a step that has no time. NextStepRelease is the silent
+	// replacement a NextHold waits on.
+	Replaceable     bool
+	NextStep        NextStep
+	NextStepAt      time.Time
+	NextStepRelease string
+	FailureReason   string
+	CreatedAt       time.Time
 	// SelectionState mirrors download_record.selection_state.
 	SelectionState string
 	// SelectedFiles is the kept indexes when SelectionState is "applied"; nil
@@ -532,6 +548,24 @@ type QueueSnapshot struct {
 	RefreshedAt time.Time
 }
 
+// queueClientTimeout bounds one client read of a queue refresh. The refresh
+// runs under qmu, so every reader of the queue waits at most this long behind
+// a client that does not answer. A variable so a spec can shorten it.
+var queueClientTimeout = 2 * time.Second
+
+// Restorer is implemented by a client that starts answering before it holds
+// every torrent it had (the builtin engine re-adds its sessions in the
+// background at boot, and each of its lookups waits for that to end). The
+// queue refresh skips a restoring client instead of waiting on it.
+type Restorer interface {
+	Restoring() bool
+}
+
+// errClientRestoring is the queue refresh's reason for not reading a client
+// that is still restoring. It is never ErrTorrentNotFound: the torrent may be
+// one the client has yet to re-add.
+var errClientRestoring = errors.New("download client is restoring its torrents")
+
 // Queue returns the live download queue from a short-TTL cached snapshot.
 // Concurrent callers collapse onto one refresh (double-checked under qmu);
 // a failed refresh degrades to the last good snapshot instead of erroring.
@@ -540,7 +574,7 @@ func (d *download) Queue(ctx context.Context) (QueueSnapshot, error) {
 	defer d.qmu.Unlock()
 
 	if d.qAt.IsZero() || time.Since(d.qAt) >= queueRefreshTTL {
-		snap, err := d.refreshQueue(ctx)
+		snap, err := d.refreshQueue(ctx, d.qSnap)
 		if err != nil {
 			if d.qAt.IsZero() {
 				return QueueSnapshot{}, err
@@ -555,7 +589,18 @@ func (d *download) Queue(ctx context.Context) (QueueSnapshot, error) {
 	return QueueSnapshot{Items: d.qSnap, RefreshedAt: d.qAt}, nil
 }
 
-func (d *download) refreshQueue(ctx context.Context) ([]QueueEntry, error) {
+// refreshQueue builds the queue from the active records and one bounded read
+// of each downloading record's client. A client that is restoring, does not
+// answer within queueClientTimeout or fails leaves its entry with the status
+// and progress prev held for that record (the record's own status and no
+// progress when prev has none); only a client answering that it does not have
+// the torrent drops them. The snapshot is shared by every reader, so the
+// client reads are detached from the triggering request's cancellation: a
+// caller that hung up must not cache a queue without progress for the next.
+func (d *download) refreshQueue(
+	ctx context.Context,
+	prev []QueueEntry,
+) ([]QueueEntry, error) {
 	ctx, span := tracer.Start(ctx, "download.queue")
 	defer span.End()
 
@@ -563,10 +608,29 @@ func (d *download) refreshQueue(ctx context.Context) ([]QueueEntry, error) {
 	if err != nil {
 		return nil, otelx.RecordSpanError(span, err)
 	}
+	last := make(map[uint32]QueueEntry, len(prev))
+	for _, e := range prev {
+		last[e.RecordID] = e
+	}
+	readCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx), queueClientTimeout)
+	defer cancel()
+
+	unproven := sync.OnceValue(func() *ent.DownloadRecord {
+		return d.unprovenReplacement(readCtx, records)
+	})
 	entries := make([]QueueEntry, len(records))
-	var wg sync.WaitGroup
+	var (
+		wg      sync.WaitGroup
+		unread  atomic.Int64
+		pending atomic.Int64
+	)
 	for i, rec := range records {
 		entries[i] = baseQueueEntry(rec)
+		if rec.Status == downloadrecord.StatusDownloading {
+			entries[i].Idle = d.idle.get(rec)
+			entries[i].Replaceable = Replaceable(rec)
+		}
 		dc, ok := config.FindDownloadClient(rec.DownloadClientName)
 		if rec.Status != downloadrecord.StatusDownloading ||
 			!ok || rec.TorrentHash == "" {
@@ -574,22 +638,25 @@ func (d *download) refreshQueue(ctx context.Context) ([]QueueEntry, error) {
 		}
 		i, rec, dc := i, rec, dc
 		wg.Go(func() {
-			client, err := d.buildClient(dc)
-			if err != nil {
-				slog.WarnContext(ctx, "queue: build client failed",
-					"client", dc.Name, "error", err)
-				return
-			}
-			t, err := client.GetTorrent(ctx, rec.TorrentHash)
+			t, client, err := d.queueTorrent(readCtx, dc, rec.TorrentHash)
 			if err != nil {
 				if errors.Is(err, ErrTorrentNotFound) {
 					slog.WarnContext(ctx,
 						"queue: torrent gone from client",
 						"hash", rec.TorrentHash, "error", err)
-				} else {
-					slog.DebugContext(ctx,
-						"queue: get torrent failed",
-						"hash", rec.TorrentHash, "error", err)
+					return
+				}
+				slog.DebugContext(ctx,
+					"queue: get torrent failed",
+					"client", dc.Name, "hash", rec.TorrentHash,
+					"error", err)
+				unread.Add(1)
+				if errors.Is(err, errClientRestoring) {
+					pending.Add(1)
+				}
+				if e, ok := last[rec.ID]; ok && liveQueueEntry(e.Status) {
+					entries[i].Progress = e.Progress
+					entries[i].Status = e.Status
 				}
 				return
 			}
@@ -597,11 +664,56 @@ func (d *download) refreshQueue(ctx context.Context) ([]QueueEntry, error) {
 			entries[i].DownloadSpeed = t.DownloadSpeed
 			entries[i].ETA = t.ETA
 			entries[i].Status = liveQueueStatus(t.Status)
+			if entries[i].Status == "downloading" && !t.Halted &&
+				t.DownloadSpeed == 0 && entries[i].Idle >= stalledAfter {
+				entries[i].Status = "stalled"
+			}
+			if entries[i].Status == "stalled" {
+				entries[i].NextStep, entries[i].NextStepAt = d.nextStep(
+					readCtx, rec, entries[i].Idle,
+					markStep(readCtx, dc, client, t), unproven(), time.Now())
+				if entries[i].NextStep == NextHold {
+					entries[i].NextStepRelease = unproven().Title
+				}
+			}
 		})
 	}
 	wg.Wait()
+	span.SetAttributes(
+		attribute.Int("queue.entries", len(entries)),
+		attribute.Int64("queue.unread", unread.Load()),
+		attribute.Int64("queue.restoring", pending.Load()),
+	)
 	sortQueue(entries)
 	return entries, nil
+}
+
+// queueTorrent is one client read of a queue refresh: no read at all of a
+// client that is restoring, a read cut at ctx's deadline otherwise.
+func (d *download) queueTorrent(
+	ctx context.Context,
+	dc config.DownloadClientEntry,
+	hash string,
+) (*Torrent, Client, error) {
+	client, err := d.buildClient(dc)
+	if err != nil {
+		return nil, nil, fmt.Errorf("build client: %w", err)
+	}
+	if r, ok := client.(Restorer); ok && r.Restoring() {
+		return nil, nil, errClientRestoring
+	}
+	t, err := client.GetTorrent(ctx, hash)
+	return t, client, err
+}
+
+// liveQueueEntry reports whether status is one a client read gives a
+// downloading record, the only ones an unread client's entry carries over.
+func liveQueueEntry(status string) bool {
+	switch status {
+	case "downloading", "stalled", "paused", "error":
+		return true
+	}
+	return false
 }
 
 // sortQueue orders the queue by how close an entry is to the library: an
@@ -655,6 +767,7 @@ func baseQueueEntry(rec *ent.DownloadRecord) QueueEntry {
 		BookKind:       string(rec.BookKind),
 		Uploaded:       rec.Uploaded,
 		Episode:        rec.Edges.AnchorEpisode,
+		Scope:          string(rec.Scope),
 		Size:           rec.Size,
 		FailureReason:  rec.FailureReason,
 		CreatedAt:      rec.CreateTime,
@@ -708,7 +821,11 @@ func liveQueueStatus(s TorrentStatus) string {
 // next download-monitor tick, reading as downloading with nothing in the
 // queue and skipped by every search. A NotFound record propagates so the
 // handler can 404, a held one yields ErrRecordHeld so it can 409.
-func (d *download) CancelQueueItem(ctx context.Context, recordID uint32) error {
+func (d *download) CancelQueueItem(
+	ctx context.Context,
+	recordID uint32,
+	blocklist bool,
+) error {
 	rec, err := d.db.FindActiveDownloadRecordByID(ctx, recordID)
 	if err != nil {
 		return err
@@ -728,15 +845,24 @@ func (d *download) CancelQueueItem(ctx context.Context, recordID uint32) error {
 			}
 		}
 	}
-	if err := d.db.DeleteDownloadRecord(ctx, recordID); err != nil {
-		return fmt.Errorf("delete download record: %w", err)
-	}
-	if m := rec.Edges.Movie; m != nil {
-		if err := d.db.SettleMovieAfterDownload(ctx, m.ID); err != nil {
-			return fmt.Errorf("revert movie: %w", err)
+	if blocklist {
+		// The cancellation below is the event this files.
+		if err := d.db.RejectCancelledRecord(
+			events.SuppressDownloadStatus(ctx), recordID, cancelledByHandReason,
+		); err != nil {
+			return fmt.Errorf("reject cancelled record: %w", err)
+		}
+	} else {
+		if err := d.db.DeleteDownloadRecord(ctx, recordID); err != nil {
+			return fmt.Errorf("delete download record: %w", err)
+		}
+		if m := rec.Edges.Movie; m != nil {
+			if err := d.db.SettleMovieAfterDownload(ctx, m.ID); err != nil {
+				return fmt.Errorf("revert movie: %w", err)
+			}
 		}
 	}
-	// The record is gone by now, so the cancel happened whatever this says: a
+	// The record is settled by now, so the cancel happened whatever this says: a
 	// failure is logged, not returned, and the monitor's own pass retries it.
 	if err := d.ReconcileStrandedMedia(ctx); err != nil {
 		slog.WarnContext(
@@ -825,7 +951,8 @@ func Automatic(ctx context.Context) context.Context {
 	return context.WithValue(ctx, automaticKey{}, true)
 }
 
-func automatic(ctx context.Context) bool {
+// IsAutomatic reports whether ctx was marked by Automatic.
+func IsAutomatic(ctx context.Context) bool {
 	marked, _ := ctx.Value(automaticKey{}).(bool)
 	return marked
 }
@@ -859,11 +986,27 @@ func (d *download) GrabTVLimited(ctx context.Context, r indexer.SearchResult, id
 	return d.grabWith(ctx, r, 0, ids[0], 0, 0, "", ids, grabTarget{maxPayloadBytes: limit})
 }
 
+type scopeKey struct{}
+
+// Scoped marks ctx with what the TV release about to be grabbed covers: one
+// episode, a season pack or a whole-series pack. GrabEpisode stores it on the
+// record it creates, which is filed under one episode whatever it covers.
+func Scoped(ctx context.Context, scope downloadrecord.Scope) context.Context {
+	return context.WithValue(ctx, scopeKey{}, scope)
+}
+
+// ScopeOf is the scope ctx was marked with, empty when it carries none.
+func ScopeOf(ctx context.Context) downloadrecord.Scope {
+	scope, _ := ctx.Value(scopeKey{}).(downloadrecord.Scope)
+	return scope
+}
+
 // GrabEpisode mirrors Grab for a TV episode. Episode status transitions are
 // owned by the caller (the TV missing searcher), so this does not touch episode
 // rows. wantedEpisodes is the set of episode IDs this release is grabbed to
 // fill/replace — nil or empty means non-selective (grab everything). It
-// gates the Flow A keep-set resolution in grab.
+// gates the Flow A keep-set resolution in grab. The record takes the scope
+// ctx carries (Scoped), and none when the caller set none.
 func (d *download) GrabEpisode(
 	ctx context.Context,
 	result indexer.SearchResult,
@@ -1046,7 +1189,10 @@ func (d *download) grabWith(
 	// another pass may have grabbed for the same title since: a second
 	// release of one episode would download beside the first. A person
 	// grabbing by hand may want exactly that, so only automatic grabs stop.
-	if (automatic(ctx) || (target.maxPayloadBytes > 0 && episodeID != 0)) && (movieID != 0 || episodeID != 0) {
+	rep := replacingFrom(ctx)
+	if rep == nil &&
+		(IsAutomatic(ctx) || (target.maxPayloadBytes > 0 && episodeID != 0)) &&
+		(movieID != 0 || episodeID != 0) {
 		episodes := wantedEpisodes
 		if episodeID != 0 {
 			episodes = append(slices.Clone(episodes), episodeID)
@@ -1087,10 +1233,7 @@ func (d *download) grabWith(
 	src, err := resolveTorrentSource(ctx, d.db, result.Download)
 	if err != nil {
 		outcome = "fetch_torrent_failed"
-		return nil, otelx.RecordSpanError(
-			span,
-			fmt.Errorf("fetch torrent: %w", err),
-		)
+		return nil, otelx.RecordSpanError(span, &fetchError{err})
 	}
 
 	if target.maxPayloadBytes > 0 {
@@ -1104,6 +1247,14 @@ func (d *download) grabWith(
 	localHash := localInfoHash(src)
 	if localHash != "" {
 		defer d.grabbing.lock(localHash)()
+	}
+	if rep != nil {
+		if err := d.checkReplacement(ctx, client, rep, src, localHash); err != nil {
+			outcome = "replacement_refused"
+			return nil, otelx.RecordSpanError(
+				span, fmt.Errorf("%w: %s", err, result.Title),
+			)
+		}
 	}
 
 	// A magnet's files are unknown until a client fetches them; the monitor's
@@ -1240,7 +1391,8 @@ func (d *download) grabWith(
 					)
 				} else {
 					keep, keptBytes, matched := computeKeepSet(
-						files, show.Edges.Seasons, show.Type == tvshow.TypeAnime,
+						files,
+						show,
 						wantedEpisodes,
 					)
 					videoTotal := countVideoCandidates(files)
@@ -1272,7 +1424,11 @@ func (d *download) grabWith(
 	if selection != nil {
 		size = selection.bytes
 	}
-	if err := checkFreeSpace(ctx, client, size); err != nil {
+	leaving := ""
+	if rep != nil {
+		leaving = rep.rec.TorrentHash
+	}
+	if err := checkFreeSpace(ctx, client, size, leaving); err != nil {
 		outcome = "no_space"
 		return nil, otelx.RecordSpanError(
 			span,
@@ -1306,6 +1462,10 @@ func (d *download) grabWith(
 		DownloadClientName: dc.Name,
 		IndexerName:        result.Indexer,
 		EpisodeIDs:         wantedEpisodes,
+		Automatic:          IsAutomatic(ctx),
+	}
+	if episodeID != 0 {
+		recordParams.Scope = ScopeOf(ctx)
 	}
 	switch {
 	case selection != nil:
@@ -1323,7 +1483,12 @@ func (d *download) grabWith(
 		persist, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 	}
-	record, err := d.db.CreateDownloadRecord(persist, recordParams)
+	var record *ent.DownloadRecord
+	if rep != nil {
+		record, err = d.fileReplacement(ctx, client, rep, recordParams)
+	} else {
+		record, err = d.db.CreateDownloadRecord(persist, recordParams)
+	}
 	if err != nil {
 		outcome = "db_record_failed"
 		return nil, otelx.RecordSpanError(
@@ -1544,9 +1709,7 @@ func (d *download) widenSelection(
 	for i, f := range clientFiles {
 		files[i] = metaFile{Index: f.Index, Path: f.Path, Size: f.Size}
 	}
-	keep, keptBytes, matched := computeKeepSet(
-		files, show.Edges.Seasons, show.Type == tvshow.TypeAnime, union,
-	)
+	keep, keptBytes, matched := computeKeepSet(files, show, union)
 	if matched == 0 {
 		// The union matches nothing in the client's actual file list — never
 		// apply a keep-set that deselects every video file. Pre-feature
@@ -1675,6 +1838,12 @@ func (d *download) CheckStatus(ctx context.Context) ([]CompletedDownload, error)
 		attribute.Int("tracked.count", len(records)),
 		attribute.Int("location_held.count", len(held)),
 	)
+	tracked := make(map[uint32]struct{}, len(records))
+	for _, record := range records {
+		tracked[record.ID] = struct{}{}
+	}
+	d.idle.keep(tracked)
+	offline := offlineRoots(ctx)
 	records = append(records, held...)
 
 	var (
@@ -1738,6 +1907,7 @@ func (d *download) CheckStatus(ctx context.Context) ([]CompletedDownload, error)
 						"failed to get torrent status",
 						"hash", record.TorrentHash, "error", err)
 				}
+				d.idle.interrupt(record.ID)
 				return
 			}
 
@@ -1764,6 +1934,7 @@ func (d *download) CheckStatus(ctx context.Context) ([]CompletedDownload, error)
 					slog.WarnContext(ctx, "sync paused episode state failed",
 						"record.id", record.ID, "error", serr)
 				}
+				d.trackIdle(ctx, record, torrent, offline)
 				return
 			}
 
@@ -1911,7 +2082,10 @@ func (d *download) PurgeRecordForHash(
 	return d.ReconcileStrandedMedia(ctx)
 }
 
-const removedByHandReason = "removed and blocklisted by hand"
+const (
+	removedByHandReason   = "removed and blocklisted by hand"
+	cancelledByHandReason = "cancelled and blocklisted by hand"
+)
 
 func (d *download) RejectRecordForHash(
 	ctx context.Context,
@@ -1920,31 +2094,63 @@ func (d *download) RejectRecordForHash(
 	ctx, span := tracer.Start(ctx, "download.reject_record_for_hash")
 	defer span.End()
 
-	rec, err := d.db.FindLiveDownloadRecordByHash(ctx, torrentHash)
-	if err != nil {
-		return otelx.RecordSpanError(
-			span, fmt.Errorf("find record for %s: %w", torrentHash, err),
-		)
+	// Each write is filtered on the status the record was read in. One that
+	// finds it moved on (the boot pass re-verifying a hold sends it to
+	// importing) reads it again once and settles it by its new status.
+	for attempt := 0; ; attempt++ {
+		rec, err := d.db.FindLiveDownloadRecordByHash(ctx, torrentHash)
+		if err != nil {
+			return otelx.RecordSpanError(
+				span, fmt.Errorf("find record for %s: %w", torrentHash, err),
+			)
+		}
+		if rec == nil {
+			return nil
+		}
+		switch rec.Status {
+		case downloadrecord.StatusDownloading:
+			err = d.db.RejectDownloadingRecord(
+				ctx,
+				rec.ID,
+				downloadrecord.RejectedReasonByHand,
+				removedByHandReason,
+			)
+		case downloadrecord.StatusHeld:
+			err = d.db.FailHeldDownloadRecord(
+				ctx,
+				rec.ID,
+				downloadrecord.RejectedReasonByHand,
+				removedByHandReason,
+				true,
+			)
+		default:
+			// Importing: the importer owns the record, and its files may
+			// already be in the library.
+			if attempt > 0 {
+				slog.WarnContext(
+					ctx,
+					"removed torrent's record purged, not blocklisted: the importer took it",
+					"record.id",
+					rec.ID,
+					"hash",
+					torrentHash,
+				)
+			}
+			return otelx.RecordSpanError(
+				span,
+				d.PurgeRecordForHash(ctx, torrentHash),
+			)
+		}
+		if ent.IsNotFound(err) && attempt == 0 {
+			continue
+		}
+		if err != nil {
+			return otelx.RecordSpanError(
+				span, fmt.Errorf("reject record %d: %w", rec.ID, err),
+			)
+		}
+		return otelx.RecordSpanError(span, d.ReconcileStrandedMedia(ctx))
 	}
-	if rec == nil {
-		return nil
-	}
-	switch rec.Status {
-	case downloadrecord.StatusDownloading:
-		err = d.db.RejectDownloadingRecord(ctx, rec.ID, removedByHandReason)
-	case downloadrecord.StatusHeld:
-		err = d.db.FailHeldDownloadRecord(ctx, rec.ID, removedByHandReason, true)
-	default:
-		// Importing: the importer owns the record, and its files may already
-		// be in the library.
-		return otelx.RecordSpanError(span, d.PurgeRecordForHash(ctx, torrentHash))
-	}
-	if err != nil {
-		return otelx.RecordSpanError(
-			span, fmt.Errorf("reject record %d: %w", rec.ID, err),
-		)
-	}
-	return otelx.RecordSpanError(span, d.ReconcileStrandedMedia(ctx))
 }
 
 // ReconcileStrandedMedia reverts episodes, albums and book slots stranded in
@@ -2498,7 +2704,7 @@ type TestParams struct {
 // Test runs a connection check against the supplied params without
 // touching the database. Returns ErrUnsupportedClient when the type isn't
 // implemented or one of the typed transport errors when the probe fails.
-func (d *download) Test(ctx context.Context, p TestParams) error {
+func (d *download) Test(ctx context.Context, p TestParams) (*SaveWarning, error) {
 	ctx, span := tracer.Start(ctx, "download.test",
 		trace.WithAttributes(
 			attribute.String("download_client.type", p.ClientType),
@@ -2526,20 +2732,33 @@ func (d *download) Test(ctx context.Context, p TestParams) error {
 	})
 	if err != nil {
 		record("unsupported")
-		return otelx.RecordSpanError(span, err)
+		return nil, otelx.RecordSpanError(span, err)
 	}
 	if err := client.TestConnection(ctx); err != nil {
 		record("error")
-		return otelx.RecordSpanError(span, err)
+		return nil, otelx.RecordSpanError(span, err)
 	}
 	record("success")
-	return nil
+	reporter, ok := client.(SaveFolderReporter)
+	if !ok {
+		return nil, nil
+	}
+	warning := checkSaveFolder(ctx, reporter)
+	if warning != nil {
+		span.SetAttributes(attribute.String(
+			"download_client.save_warning", string(warning.Code),
+		))
+	}
+	return warning, nil
 }
 
 // TestByName loads the named download client from config and runs Test
 // against its credentials. Returns ErrDownloadClientNotFound when the entry
 // is missing.
-func (d *download) TestByName(ctx context.Context, name string) error {
+func (d *download) TestByName(
+	ctx context.Context,
+	name string,
+) (*SaveWarning, error) {
 	ctx, span := tracer.Start(ctx, "download.test_by_name",
 		trace.WithAttributes(attribute.String("download_client.name", name)),
 	)
@@ -2547,7 +2766,7 @@ func (d *download) TestByName(ctx context.Context, name string) error {
 
 	dc, ok := config.FindDownloadClient(name)
 	if !ok {
-		return otelx.RecordSpanError(span, config.ErrDownloadClientNotFound)
+		return nil, otelx.RecordSpanError(span, config.ErrDownloadClientNotFound)
 	}
 	return d.Test(ctx, TestParams{
 		ClientType: dc.ClientType,

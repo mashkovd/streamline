@@ -70,6 +70,7 @@ type Config struct {
 	Metadata        metadata.Provider
 	Indexers        indexer.Manager
 	Downloads       download.Downloader
+	Replacer        restapi.DownloadReplacer
 	MediaServers    mediaserver.Manager
 	ExtensionHost   *extension.Manager
 	RefreshStatus   mediaserver.RefreshStatuses
@@ -99,6 +100,7 @@ type Config struct {
 	Hygiene         *hygiene.Service
 	Importer        importer.Enqueuer
 	TrackPlans      importer.TrackPlanner
+	Reverifier      importer.Reverifier
 	Prober          ffmpeg.Prober
 	Transcoder      *transcoding.Worker
 	AuthMiddleware  func(http.Handler) http.Handler
@@ -122,6 +124,7 @@ func New(cfg Config) *Server {
 		Metadata:        cfg.Metadata,
 		Indexers:        cfg.Indexers,
 		Downloads:       cfg.Downloads,
+		Replacer:        cfg.Replacer,
 		MediaServers:    cfg.MediaServers,
 		Extensions:      cfg.ExtensionHost,
 		RefreshStatus:   cfg.RefreshStatus,
@@ -146,6 +149,7 @@ func New(cfg Config) *Server {
 		Hygiene:         cfg.Hygiene,
 		Importer:        cfg.Importer,
 		TrackPlans:      cfg.TrackPlans,
+		Reverifier:      cfg.Reverifier,
 		Store:           cfg.DB,
 		Ent:             cfg.Ent,
 		PublicURL:       config.PublicURL(),

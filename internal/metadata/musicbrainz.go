@@ -72,6 +72,10 @@ type MusicBrainz struct {
 
 func NewMusicBrainz() *MusicBrainz {
 	c := *otelx.HTTPClient
+	// fetch follows a redirect itself, on the configured server.
+	c.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	m := config.Get().Metadata
 	interval := m.MusicBrainzIntervalDuration()
 	return &MusicBrainz{
@@ -89,14 +93,45 @@ func (m *MusicBrainz) userAgent() string {
 	return "streamline/" + version + " (https://github.com/datahearth/streamline)"
 }
 
+// maxMBRedirects bounds the merges followed for one lookup.
+const maxMBRedirects = 3
+
+// redirectedPath is the web-service path a redirect names, without its host:
+// MusicBrainz answers the lookup of a merged entity with a 301 to the entity
+// it was merged into, and a mirror builds that address from the host name it
+// was configured with, which need not be one this process can reach or one
+// that serves the web service at all.
+func redirectedPath(location string) (string, bool) {
+	u, err := url.Parse(location)
+	if err != nil {
+		return "", false
+	}
+	_, path, ok := strings.Cut(u.EscapedPath(), "/ws/2/")
+	if !ok || path == "" {
+		return "", false
+	}
+	return "/" + path, true
+}
+
 // fetch waits for a token, issues the GET and hands the body to read. A 503 is
 // MusicBrainz enforcing its limit and surfaces as *RateLimitedError; a 404 as
-// ErrNotFound.
+// ErrNotFound. A redirect to another web-service path is asked for on the
+// configured server, with the same parameters.
 func (m *MusicBrainz) fetch(
 	ctx context.Context,
 	path string,
 	params url.Values,
 	read func(io.Reader) error,
+) error {
+	return m.fetchHop(ctx, path, params, read, 0)
+}
+
+func (m *MusicBrainz) fetchHop(
+	ctx context.Context,
+	path string,
+	params url.Values,
+	read func(io.Reader) error,
+	hop int,
 ) error {
 	ctx, span := tracer.Start(ctx, "metadata.musicbrainz.get",
 		trace.WithAttributes(attribute.String("musicbrainz.endpoint", path)))
@@ -126,6 +161,13 @@ func (m *MusicBrainz) fetch(
 	case http.StatusNotFound:
 		return otelx.RecordSpanError(span,
 			fmt.Errorf("musicbrainz: %s: %w", path, ErrNotFound))
+	case http.StatusMovedPermanently, http.StatusFound,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		to, ok := redirectedPath(resp.Header.Get("Location"))
+		if ok && to != path && hop < maxMBRedirects {
+			return otelx.RecordSpanError(span,
+				m.fetchHop(ctx, to, params, read, hop+1))
+		}
 	case http.StatusServiceUnavailable, http.StatusTooManyRequests:
 		// MusicBrainz throttles with 503 and names it in these headers. A 503
 		// carrying neither is a server that could not answer (a mirror whose
@@ -836,7 +878,9 @@ type mbCredit struct {
 }
 
 // canonicalRelease is the release an album follows when nobody picked one:
-// among the official releases, the one of the most preferred format family,
+// among the official releases, a sung one before a release without its vocals
+// (instrumentals, karaoke), and the censorship prefs.Lyrics asks for before
+// the other (releaseVariant), then the one of the most preferred format family,
 // then of the most preferred country (prefs, both orders empty by default),
 // then the earliest. Among releases out the same day the one with the fewest
 // audio tracks wins, then the fewest audio discs, then the first listed: the
@@ -850,12 +894,14 @@ func canonicalRelease(
 	prefs config.MusicEditionsConfig,
 ) string {
 	type rank struct {
-		format, country int
-		date            string
-		tracks, discs   int
+		variant, format, country int
+		date                     string
+		tracks, discs            int
 	}
 	less := func(a, b rank) bool {
 		switch {
+		case a.variant != b.variant:
+			return a.variant < b.variant
 		case a.format != b.format:
 			return a.format < b.format
 		case a.country != b.country:
@@ -879,6 +925,7 @@ func canonicalRelease(
 			tracks = math.MaxInt
 		}
 		rk := rank{
+			variant: releaseVariant(r.Disambig, prefs.Lyrics),
 			format:  preferenceRank(prefs.Formats, releaseFamily(r.Media)),
 			country: preferenceRank(prefs.Countries, r.Country),
 			date:    releaseSortDate(r.Date),
@@ -893,6 +940,41 @@ func canonicalRelease(
 		return releases[0].ID
 	}
 	return best
+}
+
+// Words of a release's MusicBrainz disambiguation, matched whole and case
+// aside: censoredRe for a censored release ("clean", "edited tracks"; never
+// "uncensored" or "unedited"), voicelessRe for one without its vocals.
+var (
+	censoredRe  = regexp.MustCompile(`(?i)\b(clean|edited|censored)\b`)
+	voicelessRe = regexp.MustCompile(`(?i)\b(instrumentals?|karaoke|a ?cappella)\b`)
+)
+
+// releaseVariant ranks a release by what its disambiguation says of its
+// vocals, lower first. A release without them (Korn's The Path of Totality
+// has an instrumental CD dated before the album) is last whatever lyrics
+// says; a censored one follows lyrics, empty reading as uncensored. It ranks
+// before the formats and countries: a worldwide digital release is often
+// only the clean one, the explicit one carrying no country (Limp Bizkit's
+// Chocolate Starfish).
+func releaseVariant(disambiguation, lyrics string) int {
+	if voicelessRe.MatchString(disambiguation) {
+		return 2
+	}
+	censored := censoredRe.MatchString(disambiguation)
+	switch lyrics {
+	case config.MusicEditionLyricsAny:
+		return 0
+	case config.MusicEditionLyricsCensored:
+		if censored {
+			return 0
+		}
+		return 1
+	}
+	if censored {
+		return 1
+	}
+	return 0
 }
 
 // preferenceRank is v's place in an order of preference, after every listed
@@ -1003,15 +1085,14 @@ func (rg mbReleaseGroupDetail) aliases() []string {
 	return out
 }
 
-// maxAliasReleases caps the extra release calls one album's track aliases
-// may cost.
-const maxAliasReleases = 2
-
 // fillTrackAliases gives each track the titles its recording carries on the
 // group's releases in another script: a pseudo-release is the same track
-// list transliterated or translated, recording for recording. One light call
-// per such release, none for a group that has only one script. A release
-// that cannot be read is skipped; a rate limit is the caller's to wait out.
+// list transliterated or translated, recording for recording. A group with
+// no such release costs nothing; otherwise one browse reads every release
+// with its recordings, since the one sharing the followed recordings can sit
+// anywhere in the group and two releases of one title can hold different
+// recordings. A browse that fails for any reason but a rate limit leaves the
+// tracks without aliases; a rate limit is the caller's to wait out.
 func (m *MusicBrainz) fillTrackAliases(
 	ctx context.Context,
 	details *ReleaseGroupDetails,
@@ -1023,33 +1104,29 @@ func (m *MusicBrainz) fillTrackAliases(
 			script = r.Text.Script
 		}
 	}
-	var seen []string
+	other := func(r mbRelease) bool {
+		return r.ID != details.ReleaseMBID && (r.Status == "Pseudo-Release" ||
+			(r.Text.Script != "" && r.Text.Script != script))
+	}
 	titles := map[string][]string{}
-	for _, r := range releases {
-		other := r.Status == "Pseudo-Release" ||
-			(r.Text.Script != "" && script != "" && r.Text.Script != script)
-		key := r.Text.Script + "\x00" + r.Title
-		if r.ID == details.ReleaseMBID || !other || slices.Contains(seen, key) {
-			continue
-		}
-		if len(seen) == maxAliasReleases {
-			break
-		}
-		seen = append(seen, key)
-		var rel mbRelease
-		err := m.getMax(ctx, "/release/"+url.PathEscape(r.ID),
-			url.Values{"inc": {"recordings"}}, maxMusicReleaseResponse, &rel)
+	if slices.ContainsFunc(releases, other) {
+		all, err := m.browseReleases(ctx, details.MBID, "recordings")
 		switch {
+		case err == nil:
 		case errors.Is(err, ErrRateLimited) || ctx.Err() != nil:
 			return err
-		case err != nil:
-			slog.WarnContext(ctx, "musicbrainz track aliases: release skipped",
-				"musicbrainz.release", r.ID, "error", err)
-			continue
+		default:
+			slog.WarnContext(ctx, "musicbrainz track aliases: releases unreadable",
+				"musicbrainz.release_group", details.MBID, "error", err)
 		}
-		for _, md := range rel.Media {
-			for _, t := range md.Tracks {
-				titles[t.Recording.ID] = append(titles[t.Recording.ID], t.Title)
+		for _, r := range all {
+			if !other(r) {
+				continue
+			}
+			for _, md := range r.Media {
+				for _, t := range md.Tracks {
+					titles[t.Recording.ID] = append(titles[t.Recording.ID], t.Title)
+				}
 			}
 		}
 	}
@@ -1079,7 +1156,7 @@ func (m *MusicBrainz) fetchReleaseGroup(
 	if err != nil || len(rg.Releases) < mbLookupReleaseCap {
 		return rg, err
 	}
-	rg.Releases, err = m.browseReleases(ctx, mbid)
+	rg.Releases, err = m.browseReleases(ctx, mbid, "media")
 	return rg, err
 }
 
@@ -1087,6 +1164,7 @@ func (m *MusicBrainz) fetchReleaseGroup(
 func (m *MusicBrainz) browseReleases(
 	ctx context.Context,
 	mbid string,
+	inc string,
 ) ([]mbRelease, error) {
 	var releases []mbRelease
 	for {
@@ -1096,7 +1174,7 @@ func (m *MusicBrainz) browseReleases(
 		}
 		params := url.Values{
 			"release-group": {mbid},
-			"inc":           {"media"},
+			"inc":           {inc},
 			"limit":         {"100"},
 			"offset":        {fmt.Sprint(len(releases))},
 		}
@@ -1281,6 +1359,28 @@ func (m *MusicBrainz) ResolveRelease(
 		return "", otelx.RecordSpanError(span, err)
 	}
 	return rel.ID, nil
+}
+
+func (m *MusicBrainz) ReleaseGroupOf(
+	ctx context.Context,
+	releaseMBID string,
+) (string, string, error) {
+	ctx, span := tracer.Start(ctx, "metadata.musicbrainz.release_group_of",
+		trace.WithAttributes(attribute.String("musicbrainz.mbid", releaseMBID)))
+	defer span.End()
+	var rel mbRelease
+	if err := m.get(
+		ctx,
+		"/release/"+url.PathEscape(releaseMBID),
+		url.Values{"inc": {"release-groups"}},
+		&rel,
+	); err != nil {
+		return "", "", otelx.RecordSpanError(span, err)
+	}
+	if rel.RG == nil {
+		return "", "", nil
+	}
+	return rel.RG.ID, rel.RG.Title, nil
 }
 
 // videoFormats are the MusicBrainz medium formats that hold video. DVD-Audio

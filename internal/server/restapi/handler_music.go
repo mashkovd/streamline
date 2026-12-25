@@ -12,6 +12,7 @@ import (
 	"github.com/datahearth/streamline/internal/config"
 	"github.com/datahearth/streamline/internal/db"
 	"github.com/datahearth/streamline/internal/download"
+	"github.com/datahearth/streamline/internal/indexer"
 	"github.com/datahearth/streamline/internal/library"
 	"github.com/datahearth/streamline/internal/library/roothealth"
 	"github.com/datahearth/streamline/internal/media/music"
@@ -487,6 +488,53 @@ func (s *Server) DeleteMusicArtist(
 	return DeleteMusicArtist204Response{}, nil
 }
 
+// DeleteMusicAlbum removes an album MusicBrainz no longer has under its
+// release group.
+func (s *Server) DeleteMusicAlbum(
+	ctx context.Context,
+	request DeleteMusicAlbumRequestObject,
+) (DeleteMusicAlbumResponseObject, error) {
+	if err := requireNotRequestOnly(ctx); err != nil {
+		return DeleteMusicAlbum403JSONResponse{
+			ForbiddenJSONResponse: requestOnlyResp,
+		}, nil
+	}
+	deleteFiles := request.Params.DeleteFiles != nil && *request.Params.DeleteFiles
+	if deleteFiles {
+		if err := roothealth.Require(ctx, db.RootMusic); err != nil {
+			return nil, err
+		}
+	}
+	err := s.music.DeleteAlbum(ctx, request.Id, deleteFiles)
+	conflict := func(code, msg string) (DeleteMusicAlbumResponseObject, error) {
+		return DeleteMusicAlbum409JSONResponse{Message: msg, Code: &code}, nil
+	}
+	switch {
+	case errors.Is(err, music.ErrAlbumNotFound):
+		return DeleteMusicAlbum404JSONResponse{
+			NotFoundJSONResponse: errNotFound(err.Error()),
+		}, nil
+	case errors.Is(err, music.ErrAlbumListed):
+		return conflict("album_listed", err.Error())
+	case errors.Is(err, music.ErrOutsideRoot):
+		return conflict(
+			"outside_root",
+			"a file of this album is outside the music library; nothing was deleted",
+		)
+	case errors.Is(err, metadata.ErrRateLimited):
+		return DeleteMusicAlbum429JSONResponse{
+			RateLimitedJSONResponse: errMusicBrainzRateLimited(err),
+		}, nil
+	case errors.Is(err, metadata.ErrUnavailable), errors.Is(err, context.Canceled):
+		return nil, err
+	case err != nil:
+		return DeleteMusicAlbum500JSONResponse{
+			InternalErrorJSONResponse: errInternal(ctx, err),
+		}, nil
+	}
+	return DeleteMusicAlbum204Response{}, nil
+}
+
 func (s *Server) RefreshMusicArtist(
 	ctx context.Context,
 	request RefreshMusicArtistRequestObject,
@@ -601,9 +649,14 @@ func (s *Server) SearchMusicArtistNow(
 	return SearchMusicArtistNow202Response{}, nil
 }
 
-// toMusicSearchItems maps judged releases to API items, stamping each with its
-// indexer's privacy.
-func toMusicSearchItems(releases []music.AlbumRelease) []SearchResult {
+// toMusicSearchItems maps the judged releases of an album or artist search to
+// API items, stamping each with its indexer's privacy and when it was blocked.
+func (s *Server) toMusicSearchItems(
+	ctx context.Context,
+	kind db.BlockKind,
+	id uint32,
+	releases []music.AlbumRelease,
+) []SearchResult {
 	private := indexerPrivacy()
 	items := make([]SearchResult, 0, len(releases))
 	for _, r := range releases {
@@ -613,6 +666,9 @@ func toMusicSearchItems(releases []music.AlbumRelease) []SearchResult {
 		}
 		items = append(items, item)
 	}
+	s.markBlocked(ctx, kind, id, items, func(i int) indexer.SearchResult {
+		return releases[i].Result
+	})
 	return items
 }
 
@@ -642,6 +698,7 @@ func toReleaseTracks(tracks []music.ReleaseTrackView) []ReleaseTrack {
 			Title:     t.Title,
 			HasFile:   t.HasFile,
 			InRelease: t.InRelease,
+			Monitored: t.Monitored,
 		})
 	}
 	return out
@@ -714,7 +771,9 @@ func (s *Server) BrowseMusicArtistReleases(
 	}
 	return BrowseMusicArtistReleases200JSONResponse{
 		SearchResultsJSONResponse: SearchResultsJSONResponse(
-			SearchResultList{Items: toMusicSearchItems(releases)},
+			SearchResultList{Items: s.toMusicSearchItems(
+				ctx, db.BlockArtist, request.Id, releases,
+			)},
 		),
 	}, nil
 }
@@ -881,7 +940,9 @@ func (s *Server) SearchMusicAlbumReleases(
 	}
 	return SearchMusicAlbumReleases200JSONResponse{
 		SearchResultsJSONResponse: SearchResultsJSONResponse(
-			SearchResultList{Items: toMusicSearchItems(releases)},
+			SearchResultList{Items: s.toMusicSearchItems(
+				ctx, db.BlockAlbum, request.Id, releases,
+			)},
 		),
 	}, nil
 }

@@ -5,15 +5,8 @@
 import { additionLabel } from "./additions";
 import { formatBytes } from "./format";
 import { albumPosterUrl, bookPosterUrl, moviePosterUrl, tvPosterUrl } from "./posters";
-import {
-	artistTally,
-	kindLabel,
-	releaseTypeLabel,
-	volumeLabel,
-	type Artist,
-	type ShelfItem,
-} from "./music-books";
-import type { DiskUsage, LibraryArrival, Movie, SystemInfo, TVShow } from "./types";
+import { kindLabel, releaseTypeLabel, volumeLabel } from "./music-books";
+import type { DiskUsage, LibraryArrival, LibraryFigures, LibrarySummary, SystemInfo } from "./types";
 import { m as i18n } from "./paraglide/messages.js";
 
 type Counted = (inputs: { count: string }) => string;
@@ -106,106 +99,114 @@ export type LedgerRow = {
 	movingUnit: string;
 };
 
-export function movieRow(list: Movie[]): LedgerRow {
-	const have = list.filter((m) => m.status === "available").length;
-	const moving = list.filter((m) => m.status === "downloading" || m.status === "importing").length;
-	// An unmonitored title stays "wanted" server-side though nothing searches
-	// for it, so it would advertise work that never runs.
-	const wanted = list.filter((m) => m.status === "wanted" && m.monitored).length;
+// The figures every row takes from the summary as they are.
+const figures = (f: LibraryFigures) => ({
+	total: f.total,
+	have: f.available,
+	moving: f.downloading,
+	wanted: f.wanted,
+});
+
+function movieRow(s: LibrarySummary["movies"]): LedgerRow {
 	return {
 		key: "movies",
 		token: "movie",
 		label: i18n.movies_label(),
 		href: "/movies",
-		count: plural(list.length, i18n.dash_movie_count_one, i18n.dash_movie_count_other),
-		detail: plural(have, i18n.dash_available_one, i18n.dash_available_other),
-		total: list.length,
-		have,
-		moving,
-		wanted,
-		wantedUnit: word(wanted, i18n.dash_unit_movies_one, i18n.dash_unit_movies_other),
-		movingUnit: word(moving, i18n.dash_unit_movies_one, i18n.dash_unit_movies_other),
+		count: plural(s.total, i18n.dash_movie_count_one, i18n.dash_movie_count_other),
+		detail: plural(s.available, i18n.dash_available_one, i18n.dash_available_other),
+		...figures(s),
+		wantedUnit: word(s.wanted, i18n.dash_unit_movies_one, i18n.dash_unit_movies_other),
+		movingUnit: word(s.downloading, i18n.dash_unit_movies_one, i18n.dash_unit_movies_other),
 	};
 }
 
 // Counted in episodes: a show is one row whether it lacks one episode or forty.
-export function seriesRow(list: TVShow[]): LedgerRow {
-	let total = 0,
-		have = 0,
-		moving = 0,
-		wanted = 0;
-	for (const s of list) {
-		total += s.total_episodes ?? 0;
-		have += s.have_episodes ?? 0;
-		moving += (s.downloading_episodes ?? 0) + (s.importing_episodes ?? 0);
-		if (s.monitored) wanted += s.wanted_episodes ?? 0;
-	}
+function seriesRow(s: LibrarySummary["series"]): LedgerRow {
 	return {
 		key: "series",
 		token: "episode",
 		label: i18n.series_label(),
 		href: "/series",
-		count: plural(list.length, i18n.dash_series_count_one, i18n.dash_series_count_other),
-		detail: i18n.dash_episodes_of({ have: n(have), total: n(total) }),
-		total,
-		have,
-		moving,
-		wanted,
-		wantedUnit: word(wanted, i18n.dash_unit_episodes_one, i18n.dash_unit_episodes_other),
-		movingUnit: word(moving, i18n.dash_unit_episodes_one, i18n.dash_unit_episodes_other),
+		count: plural(s.shows, i18n.dash_series_count_one, i18n.dash_series_count_other),
+		detail: i18n.dash_episodes_of({ have: n(s.available), total: n(s.total) }),
+		...figures(s),
+		wantedUnit: word(s.wanted, i18n.dash_unit_episodes_one, i18n.dash_unit_episodes_other),
+		movingUnit: word(s.downloading, i18n.dash_unit_episodes_one, i18n.dash_unit_episodes_other),
 	};
 }
 
 // Counted in releases that are out: an announced album is on the calendar,
 // not owed to the library.
-export function musicRow(list: Artist[]): LedgerRow {
-	let total = 0,
-		have = 0,
-		moving = 0,
-		wanted = 0;
-	for (const a of list) {
-		const t = artistTally(a);
-		total += t.released;
-		have += t.have;
-		moving += t.downloading;
-		wanted += t.wanted;
-	}
+function musicRow(s: LibrarySummary["music"]): LedgerRow {
 	return {
 		key: "music",
 		token: "album",
 		label: i18n.music_label(),
 		href: "/music",
-		count: plural(list.length, i18n.music_artists_one, i18n.music_artists_other),
-		detail: i18n.dash_releases_of({ have: n(have), total: n(total) }),
-		total,
-		have,
-		moving,
-		wanted,
-		wantedUnit: word(wanted, i18n.dash_unit_releases_one, i18n.dash_unit_releases_other),
-		movingUnit: word(moving, i18n.dash_unit_releases_one, i18n.dash_unit_releases_other),
+		count: plural(s.artists, i18n.music_artists_one, i18n.music_artists_other),
+		detail: i18n.dash_releases_of({ have: n(s.available), total: n(s.total) }),
+		...figures(s),
+		wantedUnit: word(s.wanted, i18n.dash_unit_releases_one, i18n.dash_unit_releases_other),
+		movingUnit: word(s.downloading, i18n.dash_unit_releases_one, i18n.dash_unit_releases_other),
 	};
 }
 
 // Counted in shelf titles, a series being one, as the books page counts them.
-export function booksRow(list: ShelfItem[]): LedgerRow {
-	const books = list.filter((i) => i.type === "book").length;
-	const have = list.filter((i) => i.status === "available").length;
-	const moving = list.filter((i) => i.status === "downloading").length;
-	const wanted = list.filter((i) => i.status === "wanted").length;
+function booksRow(s: LibrarySummary["books"]): LedgerRow {
 	return {
 		key: "books",
 		token: "book",
 		label: i18n.books_label(),
 		href: "/books",
-		count: plural(list.length, i18n.dash_title_count_one, i18n.dash_title_count_other),
-		detail: `${plural(books, i18n.dash_book_count_one, i18n.dash_book_count_other)} · ${plural(list.length - books, i18n.dash_series_count_one, i18n.dash_series_count_other)}`,
-		total: list.length,
-		have,
-		moving,
-		wanted,
-		wantedUnit: word(wanted, i18n.dash_unit_titles_one, i18n.dash_unit_titles_other),
-		movingUnit: word(moving, i18n.dash_unit_titles_one, i18n.dash_unit_titles_other),
+		count: plural(s.total, i18n.dash_title_count_one, i18n.dash_title_count_other),
+		detail: `${plural(s.books, i18n.dash_book_count_one, i18n.dash_book_count_other)} · ${plural(s.series, i18n.dash_series_count_one, i18n.dash_series_count_other)}`,
+		...figures(s),
+		wantedUnit: word(s.wanted, i18n.dash_unit_titles_one, i18n.dash_unit_titles_other),
+		movingUnit: word(s.downloading, i18n.dash_unit_titles_one, i18n.dash_unit_titles_other),
 	};
+}
+
+// A library's place in the ledger, known before the summary answers: the four
+// rows stand in this order from the first paint.
+const LEDGER_KINDS: { key: LedgerRow["key"]; token: KindToken; label: () => string }[] = [
+	{ key: "movies", token: "movie", label: i18n.movies_label },
+	{ key: "series", token: "episode", label: i18n.series_label },
+	{ key: "music", token: "album", label: i18n.music_label },
+	{ key: "books", token: "book", label: i18n.books_label },
+];
+
+// One ledger line: the row once the summary is read, a skeleton while it is on
+// its way, or the failure with a way to ask again.
+export type LedgerEntry = { key: LedgerRow["key"]; token: KindToken; label: string } & (
+	| { state: "loading" }
+	| { state: "error"; retry: () => void }
+	| { state: "ready"; row: LedgerRow }
+);
+
+// What the ledger reads of the summary query. Data once read keeps its rows
+// through a failed refetch. Without any, a failure is read off its count and
+// not `isError`, which every new attempt clears: the error lines stand through
+// the automatic ones, and only `asking`, a person's own retry, swaps them for
+// the skeletons.
+export type LedgerSource = {
+	data: LibrarySummary | undefined;
+	errorUpdateCount: number;
+};
+
+export function ledgerEntries(q: LedgerSource, asking: boolean, retry: () => void): LedgerEntry[] {
+	const rows = q.data && {
+		movies: movieRow(q.data.movies),
+		series: seriesRow(q.data.series),
+		music: musicRow(q.data.music),
+		books: booksRow(q.data.books),
+	};
+	return LEDGER_KINDS.map(({ key, token, label }) => {
+		const base = { key, token, label: label() };
+		if (rows) return { ...base, state: "ready", row: rows[key] };
+		if (q.errorUpdateCount > 0 && !asking) return { ...base, state: "error", retry };
+		return { ...base, state: "loading" };
+	});
 }
 
 // Free space across the library volumes system info probes, falling back to

@@ -8,6 +8,7 @@ Find what you're seeing in the table below, then jump straight to the fix. Order
 | Titles sit at **Wanted** forever | No working indexer/client, or quality profile rejecting every release | [Nothing ever gets grabbed](#nothing-ever-gets-grabbed) |
 | A built-in indexer's card says **login failed**, or a search says `blocked by a browser challenge` | Wrong settings, a captcha to type, or no challenge solver | [A built-in indexer can't log in or is challenged](#a-built-in-indexer-cant-log-in-or-is-challenged) |
 | Torrent completes in the client but Streamline does nothing with it | Held for review, or a path/mount mismatch | [Downloads finish but never import](#downloads-finish-but-never-import) |
+| A failed import names a file ending in `.streamline-replaced`, or you find one in the library | A replace was stopped halfway, or could not be undone | [A file ending in .streamline-replaced](#a-file-ending-in-streamline-replaced) |
 | Container exits on first start: `config file … does not exist and cannot be created` | The config directory is not writable by Streamline's uid/gid | [The config file cannot be created](#the-config-file-cannot-be-created) |
 | Import fails writing to disk | Streamline's uid/gid can't write to your media directories | [Permission denied on import](#permission-denied-on-import) |
 | No password, or too many failed logins | Seed password never seen, or account/IP locked out | [I can't log in](#i-cant-log-in) |
@@ -23,10 +24,24 @@ Find what you're seeing in the table below, then jump straight to the fix. Order
 | Won't start after an update: `back up the database before migrating` | The pre-migration backup could not be written | [Won't start: backup before migrating failed](#wont-start-backup-before-migrating-failed) |
 | Won't start: `the secret is empty` or `the secret is shorter than 16 bytes` | `auth.session_secret` or its `_file` is blank or too short | Set at least 16 bytes, or remove the key to have one generated ([The signing secret](Authentication-and-SSO#the-signing-secret)) |
 | `unable to open database file` / general DB errors | More than one writer, or the DB is on a network filesystem | [Database is locked](#database-is-locked) |
+| The pill in the top bar is amber or red | A disk filling up, a library offline, ffprobe missing or a refused Hardcover key | [What the health pill says](#what-the-health-pill-says) |
 | Need to see what's actually happening | — | [Where the logs are](#where-the-logs-are) |
 | Ready to report a bug | — | [Filing a good bug report](#filing-a-good-bug-report) |
 
 ---
+
+## What the health pill says
+
+Administrators see a pill at the right of the top bar. Click it for the list of causes, the most serious first, each with what to do and a link to the settings page that fixes it. On a phone, a dot on **More** says there is something to read, under **More → System status**. **Check again** asks the server right away.
+
+| State | Causes |
+|---|---|
+| **Healthy** | None |
+| **Needs attention** | The volume holding `data_dir` is 70 to 89 % full, ffprobe was not found, or Hardcover rejects the API key. Streamline works, but less well |
+| **Action required** | The volume holding `data_dir` is 90 % full or more, or [a library root is offline](#a-library-root-is-offline). Something has stopped, or is about to |
+| **Unknown** | The server has not answered the check yet, or could not. That alone does not mean anything is broken |
+
+The number beside the state counts the causes. A public address without HTTPS is listed under **Good to know** and does not change the state: on a home network it can be on purpose. To clear it, put an HTTPS proxy in front and set `STREAMLINE_PUBLIC_URL`.
 
 ## Searching finds nothing at all
 
@@ -96,7 +111,7 @@ On Settings → Indexers, hover **login failed** on the indexer's card: it gives
 
 The torrent completes in your client, and then nothing.
 
-**Check the queue first — it may be waiting on you.** A finished download whose file disagrees with what the release claimed is [held](Activity-and-Calendar#the-queue), not failed: the Queue (**Queue & History**) shows it as **Held** with the checks it failed, and nothing moves until you choose **Import anyway** (or **Import**, once you have picked the tracks or albums), **Delete**, or **Delete & search again**. From the outside this looks identical to a stall, so rule it out before reading a single log line. If holds aren't something you want, the checks are all configurable — see [Import verification](Configuration-Reference#import-verification).
+**Check the queue first — it may be waiting on you.** A finished download whose file disagrees with what the release claimed is [held](Activity-and-Calendar#the-queue), not failed: the Queue (**Queue & History**) shows it as **Held** with the checks it failed, and nothing moves until you choose **Check again**, **Import anyway** (or **Import**, once you have picked the tracks or albums), **Delete**, or **Delete & search again**. After an upgrade Streamline checks held downloads again by itself, so one that a since-fixed check held is imported without you (not one held only for its location or by **always ask**, one meant to replace a file when the title holds a file now, nor one whose check needs ffprobe while ffprobe is off or cannot read the file). From the outside this looks identical to a stall, so rule it out before reading a single log line. If holds aren't something you want, the checks are all configurable — see [Import verification](Configuration-Reference#import-verification).
 
 Otherwise this is nearly always a **path problem**, and the logs will name it.
 
@@ -122,9 +137,34 @@ Fix the mounts (one parent mount, per [the folder rule](Installation#before-you-
 
 **Season pack matched no episodes.** A pack was downloaded but Streamline couldn't map its files onto episodes you're missing — usually non-standard episode numbering. Import the files by hand via an [import scan](Importing-an-Existing-Library).
 
+**A season pack failed with `season pack imported N episodes`.** One of the pack's files could not be imported; the message starts with that file's own error. The episodes that did import keep their files, the others go back to wanted, and the torrent is left in the download client with the files that were not imported. Fix what the error names, then use **Retry import** on the entry in [Activity › History](Activity-and-Calendar): it takes only the episodes still missing.
+
 **An import scan entry fails with `only N of M files matched an episode`.** The folder is refused rather than adopted into the wrong show. Two things cause it. Either the folder really is a different show — accept a different match in the review list. Or the filenames carry numbering the show doesn't have: `S02E23` for a season with 22 episodes is a re-numbered DVD rip, and the guard is right to refuse it. Check the season and episode numbers on the series page against the filenames before treating it as a bug.
 
 **A failed import is not a dead end.** Expand the row in **Queue & History → History** and use **Retry import** once you've fixed the cause. It clears the attempt counter and hands the record back to the importer. It reads the *same* files as before, so fixing the cause first is the whole point — retrying an unchanged failure just fails again.
+
+## A file ending in .streamline-replaced
+
+When an import replaces a movie's or an episode's file (an upgrade, or a grab with *replace existing*), Streamline first renames the old file to `<name>.streamline-replaced` in the same folder, places the new one, and deletes the old one only once the new one is recorded. If placing or recording fails, the old file is renamed back. You normally never see that name.
+
+One is left behind when the replace did not finish:
+
+- Streamline was stopped or crashed between setting the old file aside and recording the new one.
+- The new file was placed, recording it failed, and taking it back out could not be proven safe. That import fails with `replace not undone`, and its reason says where the original and the new file are.
+- The new file was recorded, and deleting the old one failed.
+
+**What Streamline does on its own.** The next import that replaces that movie's or episode's file (a restart retries the interrupted one) renames the leftover back and carries on when all of this holds: nothing is at the original path, the leftover has exactly the size Streamline recorded for the file, and the release is still in the download folder. It never deletes a leftover and never renames it over another file. In every other case, and always for a season pack (whose other episodes still import), the import fails and **History** shows:
+
+```
+a file set aside by an earlier replace is in the way: /media/movies/Flick (2024)/Flick.mkv.streamline-replaced, its original path is free; compare it with the tracked file before renaming it back
+```
+
+**What to do.** The title's page shows the file Streamline tracks, with its size. Compare the leftover with it.
+
+- **`its original path is free`**: the leftover is normally your library file, renamed away. Check that its size is the one on the title's page, then rename it back (remove `.streamline-replaced`). With `import_mode: move`, the interrupted import may already have moved the new release into the title's folder under its own name, untracked: move it back to its download folder before retrying, or delete it and grab again.
+- **`its original path holds another file`**: there are two files. If the file at the original path is the one the title's page describes (the replace was recorded), the leftover is the old, replaced copy: delete it. If the page still describes the old file, the file at the path is the new release, placed but never recorded: move it back to its download folder (a `replace not undone` reason names the source it came from), or out of the library, and rename the leftover back.
+
+Then use **Retry import** on the failed row, which runs the replace again from the start, or search and grab again. A leftover nothing complains about (the replacement was recorded under another file name) only takes disk space and can be deleted once you have checked the title's file plays.
 
 ---
 
@@ -136,6 +176,8 @@ Streamline never tells the client where to save. It expects the files at `librar
 
 - **qBittorrent's torrent management mode is Manual** (its default). In Manual mode a category's save path is ignored, so a grab tagged `streamline` still lands in the default save path. Set Options → Downloads → **Default Torrent Management Mode: Automatic**, and give the `streamline` category your download folder as its save path. For a torrent already downloaded, right-click it → **Automatic Torrent Management** (or **Set location**) to move it. Transmission and Deluge behave the same way whenever their download directory is not your download folder.
 - **The client and Streamline see the folder under different paths** (Docker, Kubernetes). Add a [path mapping](Configuration-Reference#path-mappings) from the client's path to Streamline's.
+
+For qBittorrent, **Test connection** in Settings → Download clients warns about both before anything is downloaded, and names the folders.
 
 While qBittorrent is moving a torrent's files (switching it to Automatic Torrent Management, **Set location**, or out of its incomplete folder), Streamline shows it as downloading and waits for the move to end before it imports. You don't need to do anything else: Streamline checks again every 30 seconds and starts the import as soon as the files are at either path. **Import anyway** is not offered, since there is nothing to import yet; **Delete** removes the torrent and its files from the client.
 
@@ -272,10 +314,10 @@ Also: **a provider whose discovery fails at startup is unavailable until the nex
 The redirect URI to register at your IdP is:
 
 ```
-<scheme>://<host you reached Streamline on>/auth/oidc/<provider-name>/callback
+<scheme>://<host you reached Streamline on>/auth/oidc/<id>/callback
 ```
 
-using the exact `name` you gave the provider.
+where `<id>` is the provider's `id` (or `name`, its former spelling, exactly as written).
 
 **"Invalid parameter: redirect_uri" from the IdP.** The URI Streamline sends is built per-request from the scheme and host the request arrived on, so behind a TLS-terminating proxy it comes out as `http://…` — never matching the `https://…` you registered — unless `server.trusted_proxies` names that proxy. Same fix as [Login loops back to the login page](#login-loops-back-to-the-login-page). `STREAMLINE_PUBLIC_URL` does **not** override it.
 
@@ -349,7 +391,7 @@ While a root is offline, nothing changes for it:
 - The missing searches and RSS make no automatic grab for it. A grab you make by hand still goes through, and its import waits.
 - Scheduled tag writes and transcodes for it wait. Renames, re-identify, applying album tags, deletes with files, uploads and import commits answer `409` with `code: library_offline`.
 
-If the volume comes back, everything resumes by itself. The health pill turns **Degraded**, and **Settings → Library** names the root, its path and the reason, with a way out for each case.
+If the volume comes back, everything resumes by itself. The [health pill](#what-the-health-pill-says) turns red, **Action required**, and **Settings → Library** names the root, its path and the reason, with a way out for each case.
 
 The log carries one `CRITICAL` line when a root goes offline and one `INFO` line when it returns. At boot, a root whose stored paths all sit under another prefix also logs:
 

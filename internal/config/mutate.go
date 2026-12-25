@@ -82,6 +82,7 @@ type DownloadPatch struct {
 	SelectionGrace *string
 	SpaceCheck     *bool
 	SpaceReserveGB *uint8
+	StallTimeout   *string
 	// PathMappings replaces the whole list when non-nil. A pointer to an empty
 	// slice is how the list is cleared; nil leaves it alone.
 	PathMappings *[]PathMapping
@@ -357,9 +358,13 @@ func (p *MusicTagsPatch) apply(c *MusicTagsConfig) {
 type MusicEditionsPatch struct {
 	Formats   *[]string
 	Countries *[]string
+	Lyrics    *string
 }
 
 func (p *MusicEditionsPatch) apply(c *MusicEditionsConfig) {
+	if p.Lyrics != nil {
+		c.Lyrics = *p.Lyrics
+	}
 	if p.Formats != nil {
 		c.Formats = *p.Formats
 	}
@@ -562,6 +567,11 @@ func UpdateDownload(
 	); err != nil {
 		return DownloadConfig{}, err
 	}
+	if patch.StallTimeout != nil {
+		if err := checkStallTimeout(*patch.StallTimeout); err != nil {
+			return DownloadConfig{}, err
+		}
+	}
 	if err := checkPathMappings(patch.PathMappings); err != nil {
 		return DownloadConfig{}, err
 	}
@@ -579,6 +589,9 @@ func UpdateDownload(
 		}
 		if patch.SpaceReserveGB != nil {
 			c.Download.SpaceReserveGB = *patch.SpaceReserveGB
+		}
+		if patch.StallTimeout != nil {
+			c.Download.StallTimeout = *patch.StallTimeout
 		}
 		if patch.PathMappings != nil {
 			c.Download.PathMappings = *patch.PathMappings
@@ -751,7 +764,8 @@ func applyRotatePatch(dst *LogRotate, p *LogRotatePatch) {
 
 // AddOIDCProvider probes the issuer's discovery document, then appends the
 // provider to the auth.oidc list. Returns ErrOIDCProviderExists if the name
-// is already in use or ErrOIDCDiscoveryFailed if the issuer is unreachable.
+// is already a provider's ID or ErrOIDCDiscoveryFailed if the issuer is
+// unreachable.
 //
 // Discovery runs against the caller's ctx (with a 5s timeout) so slow remotes
 // can't hold the config lock — Update is called only after the probe returns.
@@ -759,7 +773,7 @@ func AddOIDCProvider(ctx context.Context, p OIDCConfig) error {
 	cur := Get()
 	if cur != nil {
 		for _, existing := range cur.Auth.OIDC {
-			if existing.Name == p.Name {
+			if existing.ProviderID() == p.ProviderID() {
 				slog.WarnContext(
 					ctx,
 					"oidc provider name already in use",
@@ -785,7 +799,7 @@ func AddOIDCProvider(ctx context.Context, p OIDCConfig) error {
 
 	return Update(ctx, func(c *Config) error {
 		for _, existing := range c.Auth.OIDC {
-			if existing.Name == p.Name {
+			if existing.ProviderID() == p.ProviderID() {
 				return ErrOIDCProviderExists
 			}
 		}
@@ -822,7 +836,7 @@ func UpdateOIDCProvider(
 	return Update(ctx, func(c *Config) error {
 		idx := -1
 		for i, p := range c.Auth.OIDC {
-			if p.Name == name {
+			if p.ProviderID() == name {
 				idx = i
 				break
 			}
@@ -875,7 +889,7 @@ func DeleteOIDCProvider(ctx context.Context, name string) error {
 		found := false
 		next := make([]OIDCConfig, 0, len(c.Auth.OIDC))
 		for _, p := range c.Auth.OIDC {
-			if p.Name == name {
+			if p.ProviderID() == name {
 				found = true
 				continue
 			}

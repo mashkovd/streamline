@@ -10,6 +10,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/onsi/gomega/gleak"
 
 	"github.com/stretchr/testify/mock"
 
@@ -18,9 +19,11 @@ import (
 	"github.com/datahearth/streamline/internal/db"
 	mockdownload "github.com/datahearth/streamline/internal/download/mocks"
 	mockindexer "github.com/datahearth/streamline/internal/indexer/mocks"
+	"github.com/datahearth/streamline/internal/library/removal"
 	"github.com/datahearth/streamline/internal/metadata"
 	mockmeta "github.com/datahearth/streamline/internal/metadata/mocks"
 	mockposters "github.com/datahearth/streamline/internal/posters/mocks"
+	"github.com/datahearth/streamline/internal/testutil"
 	"github.com/datahearth/streamline/internal/testutil/configtest"
 )
 
@@ -37,11 +40,35 @@ type env struct {
 	posters   *mockposters.MockManager
 	idx       *mockindexer.MockManager
 	dl        *mockdownload.MockDownloader
-	// torrents is what a delete handed to RemoveTitleTorrents.
-	torrents []db.TorrentRef
-	svc      *Service
-	cacheArt func(id uint32)
+	svc       *Service
+	cacheArt  func(id uint32)
 }
+
+// built is every env the running spec built.
+var built []*env
+
+// Every AfterEach runs before every DeferCleanup, so the service's background
+// work stops, and the spec is checked for goroutines still running, while its
+// database, config and directories still stand.
+var _ = AfterEach(func() {
+	services := make([]*Service, 0, len(built))
+	for _, e := range built {
+		services = append(services, e.svc)
+	}
+	built = nil
+	testutil.StopBackground(
+		services,
+		// The scheduler manualContext starts is the spec's own; its
+		// DeferCleanup stops it after this check, and FailOnLeaks checks it
+		// then.
+		gleak.IgnoringTopFunction(
+			"github.com/datahearth/streamline/internal/scheduler.(*Scheduler).Start",
+		),
+		gleak.IgnoringTopFunction(
+			"github.com/datahearth/streamline/internal/scheduler.(*Scheduler).runJob",
+		),
+	)
+})
 
 // newEnv builds the harness; withEnrichment wires the Wikipedia and Deezer
 // photo steps, which stay off otherwise.
@@ -57,20 +84,8 @@ func newEnv(withEnrichment bool) *env {
 	e.posters = mockposters.NewMockManager(GinkgoT())
 	e.idx = mockindexer.NewMockManager(GinkgoT())
 	e.dl = mockdownload.NewMockDownloader(GinkgoT())
-	// A delete with files reads the title's torrents from the store, as the
-	// manager does, and the removal is only recorded.
-	e.dl.EXPECT().TitleTorrents(mock.Anything, mock.Anything, mock.Anything).
-		RunAndReturn(func(
-			ctx context.Context, kind db.TitleKind, id uint32,
-		) []db.TorrentRef {
-			refs, err := e.store.TitleTorrents(ctx, kind, id)
-			Expect(err).NotTo(HaveOccurred())
-			return refs
-		}).Maybe()
-	e.dl.EXPECT().RemoveTitleTorrents(mock.Anything, mock.Anything).
-		Run(func(_ context.Context, refs []db.TorrentRef) {
-			e.torrents = append(e.torrents, refs...)
-		}).Return().Maybe()
+	// What a delete owes the clients stays in the store, for a spec to read.
+	e.dl.EXPECT().RemoveOwedTorrents(mock.Anything).Return(nil).Maybe()
 	stubCoverPaths(e.posters)
 	var (
 		ov metadata.OverviewProvider
@@ -96,7 +111,9 @@ func newEnv(withEnrichment bool) *env {
 		lk,
 		nil,
 		nil,
+		syncRemovals{removal.New(e.store, e.dl, nil)},
 	)
+	built = append(built, e)
 	e.setConfig(map[string]any{})
 	return e
 }
@@ -247,4 +264,55 @@ func newArtistParams() db.CreateArtistParams {
 	return db.CreateArtistParams{
 		MBID: "mbid-n", Name: "Nirvana", SortName: "Nirvana", WikidataID: "Q11649",
 	}
+}
+
+// hangUpAtDelete returns a context cancelled as a delete reaches the database.
+func (e *env) hangUpAtDelete() context.Context {
+	GinkgoHelper()
+	ctx, cancel := context.WithCancel(e.ctx)
+	DeferCleanup(cancel)
+	e.svc.db = hangUpStore{Store: e.store, hangUp: cancel}
+	return ctx
+}
+
+// owedTorrents lists the "client/hash" of the torrents deletes left owed.
+func (e *env) owedTorrents() []string {
+	GinkgoHelper()
+	rows, err := e.store.ListTitleTorrentRemovals(e.ctx)
+	Expect(err).NotTo(HaveOccurred())
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.Client+"/"+r.Hash)
+	}
+	return out
+}
+
+// syncRemovals runs a removal pass on the caller's goroutine, so a spec sees
+// what a delete with files leaves on disk as soon as it returns.
+type syncRemovals struct{ *removal.Service }
+
+func (r syncRemovals) Start(ctx context.Context) {
+	defer GinkgoRecover()
+	Expect(r.Run(ctx)).To(Succeed())
+}
+
+// hangUpStore cancels its caller's context as a title delete reaches the
+// database: a client hanging up in the middle of one.
+type hangUpStore struct {
+	db.Store
+	hangUp context.CancelFunc
+}
+
+func (s hangUpStore) DeleteArtist(
+	ctx context.Context, id uint32, stat db.FileStat,
+) ([]uint32, error) {
+	s.hangUp()
+	return s.Store.DeleteArtist(ctx, id, stat)
+}
+
+func (s hangUpStore) DeleteAlbum(
+	ctx context.Context, id uint32, stat db.FileStat,
+) error {
+	s.hangUp()
+	return s.Store.DeleteAlbum(ctx, id, stat)
 }

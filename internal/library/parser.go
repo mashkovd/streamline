@@ -6,17 +6,26 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 type ParseResult struct {
 	// Specials is set when the season read is season 0, which tells the name
 	// from one naming no season: Season is 0 for both.
-	Specials       bool
-	Title          string
-	Year           uint16
-	Season         uint16
-	Episode        uint16
-	SeasonPack     bool
+	Specials bool
+	Title    string
+	Year     uint16
+	// TitleYear is the last non-leading year before the first release marker
+	// (season or episode numbering, resolution or source). Year is the last
+	// non-leading year anywhere in the name, including an episode titled "1969".
+	TitleYear  uint16
+	Season     uint16
+	Episode    uint16
+	SeasonPack bool
+	// TitledSpecial is one special named by its title under a season token
+	// ("Show.S05.Special.The.Title", "Show.S00.Christmas.Special"), which
+	// leaves SeasonPack and AbsoluteNumber unset. namesSpecial holds the rule.
+	TitledSpecial  bool
 	AbsoluteNumber uint16
 	AirDate        *time.Time
 	Resolution     string
@@ -76,6 +85,10 @@ var (
 		`(?i)\b(?:S00|(?:season|saison)[. ]00?)` +
 			`(?:[. ](?:-[. ])?E(?:p(?:isode[. ]?)?)?(\d{1,3})\b|\s+-\s+(\d{1,3})(?:v\d)?` +
 			`(?:\s*$|\s*[\[(]|\s+(?:-\s+)?(?:\pL|\d{3,4}p)))`,
+	)
+	// specialWordRe captures the word "special" standing on its own.
+	specialWordRe = regexp.MustCompile(
+		`(?i)(?:^|[^\pL\pN])(special)(?:[^\pL\pN]|$)`,
 	)
 	// Non-scene releases spell the season out — French trackers in particular
 	// ("Breaking Bad Saison 04 Complète Multi …"). Without this the name carries
@@ -147,11 +160,12 @@ func Parse(filename string) ParseResult {
 		filename,
 	); m != nil &&
 		cleanGroup(m[1]) != "" {
-		r.Group = cleanGroup(m[1])
-		r.Group, filename = expandHyphenatedGroup(
-			r.Group, filename[:len(filename)-len(m[0])],
+		group, rest := expandHyphenatedGroup(
+			cleanGroup(m[1]), filename[:len(filename)-len(m[0])],
 		)
-		filename += m[2]
+		if inGroupPosition(rest) {
+			r.Group, filename = group, rest+m[2]
+		}
 	} else if m := dotGroupRe.FindStringSubmatch(
 		filename,
 	); m != nil {
@@ -220,22 +234,30 @@ func Parse(filename string) ParseResult {
 	}
 	// Season pack: SXX (or a spelled-out season) present but no SXXEXX matched.
 	if r.Episode == 0 && !r.SeasonPack {
-		m := seasonPackRe.FindStringSubmatch(filename)
+		m := seasonPackRe.FindStringSubmatchIndex(filename)
 		if m == nil {
-			m = longSeasonRe.FindStringSubmatch(filename)
+			m = longSeasonRe.FindStringSubmatchIndex(filename)
 		}
 		if m != nil {
-			if s, err := strconv.ParseUint(m[1], 10, 16); err == nil {
+			if s, err := strconv.ParseUint(
+				filename[m[2]:m[3]], 10, 16,
+			); err == nil {
 				r.Season = uint16(s)
 				r.Specials = s == 0
-				// A dated S00 is the special aired that day.
-				r.SeasonPack = s != 0 || r.AirDate == nil
+				// A run of episodes after the title is the season's pack.
+				if !episodeRun && namesSpecial(filename[m[3]:]) {
+					r.TitledSpecial = true
+				} else {
+					// A dated S00 is the special aired that day.
+					r.SeasonPack = s != 0 || r.AirDate == nil
+				}
 			}
 		}
 	}
 	// Anime absolute: only when no season token and no daily date. The digits
-	// of an S00 pack are its tags or its range, never an absolute number.
-	if !r.SeasonPack && !episodeRun &&
+	// of an S00 pack are its tags or its range, never an absolute number, and a
+	// number beside a special's title counts nothing the library numbers.
+	if !r.SeasonPack && !r.TitledSpecial && !episodeRun &&
 		r.Season == 0 && r.Episode == 0 && r.AirDate == nil {
 		if m := absoluteRe.FindStringSubmatch(filename); m != nil {
 			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 && n < 2000 {
@@ -266,6 +288,7 @@ func Parse(filename string) ParseResult {
 	// the year the release is left with an empty title and no candidates at all.
 	// A name whose only year leads it ("1917.mkv") keeps the digits as its title
 	// and reports no year.
+	titleEnd := firstReleaseMarker(filename, r)
 	yearIdx := -1
 	for _, match := range yearRe.FindAllStringSubmatchIndex(filename, -1) {
 		if match[2] == 0 {
@@ -278,11 +301,17 @@ func Parse(filename string) ParseResult {
 		); err == nil {
 			r.Year = uint16(y)
 			yearIdx = match[2]
+			if yearIdx < titleEnd {
+				r.TitleYear = r.Year
+			}
 		}
 	}
 
 	// Title = everything before the first matched token
-	r.Title = extractTitle(filename, r, yearIdx)
+	if yearIdx >= 0 {
+		titleEnd = min(titleEnd, yearIdx)
+	}
+	r.Title = cleanReleaseTitle(filename[:titleEnd])
 
 	return r
 }
@@ -307,7 +336,8 @@ var nonGroupTags = map[string]bool{
 	"sdr": true, "hlg": true, "imax": true, "remux": true, "proper": true,
 	"repack": true, "extended": true, "remastered": true, "uncut": true,
 	"complete": true, "integral": true, "integrale": true, "collection": true,
-	"series": true, "limited": true, "internal": true,
+	"series": true, "limited": true, "internal": true, "edition": true,
+	"special": true, "specials": true, "features": true,
 	// tails of hyphenated source tags ("Blu-Ray", "WEB-DL"), which groupRe
 	// captures when the name is space-separated.
 	"ray": true, "dl": true,
@@ -322,9 +352,17 @@ func isNonGroupTag(tok string) bool {
 	if nonGroupTags[strings.ToLower(tok)] {
 		return true
 	}
-	return resolutionRe.MatchString(tok) ||
+	// An empty match is not numbering.
+	return isNumberingToken(tok) || resolutionRe.MatchString(tok) ||
 		sourceRe.MatchString(tok) ||
 		codecRe.MatchString(tok)
+}
+
+func isNumberingToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	return seasonEpRe.FindString(tok) == tok || seasonTokenRe.FindString(tok) == tok
 }
 
 // cleanGroup validates a dash-captured group candidate, returning "" when it is
@@ -371,6 +409,28 @@ func expandHyphenatedGroup(group, rest string) (string, string) {
 		return group, rest
 	}
 	return rest[cut+1:] + "-" + group, rest[:cut]
+}
+
+// inGroupPosition reports whether a dash cut from the end of a name, leaving
+// rest before it, sits where a release group goes. A name written without
+// spaces is a scene name, whose last dash is its group as soon as anything
+// marks it as a release ("Show.S03E07.PDTV.XviD-LOL"). A name with spaces
+// carries its title as written, hyphenated words included, so the dash must
+// follow a resolution, source or codec ("… 1080p WEB x264-GRP") or a closing
+// bracket ("… [1080p]-GRP"). "Show (2020) - S02E04 - Savez-vous danser
+// [2160p]", the shape the default naming template writes, has neither: read
+// as the group "vous danser", it makes a release_group custom format score
+// the file as a known non-preferred group, and the same release is grabbed
+// again as an upgrade. A year or an episode number proves nothing there,
+// since the template puts both before the episode title.
+func inGroupPosition(rest string) bool {
+	if !strings.Contains(rest, " ") {
+		return looksLikeRelease(rest)
+	}
+	rest = strings.TrimRight(rest, " ")
+	return strings.HasSuffix(rest, ")") || strings.HasSuffix(rest, "]") ||
+		resolutionRe.MatchString(rest) || sourceRe.MatchString(rest) ||
+		codecRe.MatchString(rest)
 }
 
 // looksLikeRelease reports whether s carries at least one release token,
@@ -496,10 +556,13 @@ func ParseSeasonSpan(name string) SeasonSpan {
 	if namesSeriesAndSpecials(name) {
 		return SeasonSpan{Complete: true, Specials: true}
 	}
-	if p := Parse(name); p.SeasonPack {
-		if p.Season == 0 {
-			return SeasonSpan{Specials: true}
-		}
+	switch p := Parse(name); {
+	case p.TitledSpecial:
+		// One special, whatever tag follows its title.
+		return SeasonSpan{}
+	case p.SeasonPack && p.Season == 0:
+		return SeasonSpan{Specials: true}
+	case p.SeasonPack:
 		return SeasonSpan{From: p.Season, To: p.Season}
 	}
 	if completePackRe.MatchString(name) {
@@ -530,16 +593,71 @@ func (s SeasonSpan) EpisodeCount(perSeason map[uint16]int) int {
 	return total
 }
 
-// extractTitle returns the name up to its first technical token. yearIdx is the
-// byte offset of the year Parse settled on, or -1 for none — searching for the
-// year's *text* instead would find the title's own digits first ("Fantasia 2000
-// (2000)" would cut at the title).
-func extractTitle(filename string, r ParseResult, yearIdx int) string {
-	// Find the position of the first technical token
-	cutPos := len(filename)
-	if yearIdx >= 0 && yearIdx < cutPos {
-		cutPos = yearIdx
+// specialJoiners are the words that add a special to a pack ("S01 with
+// Special"), and specialExtras the ones that make "special" a tag of the pack
+// ("S01 Special Edition", "S01 Special Features", "S01 Special Included").
+var (
+	specialJoiners = map[string]bool{
+		"and": true, "with": true, "w": true, "inc": true, "incl": true,
+		"including": true, "included": true, "plus": true, "et": true,
+		"avec": true,
 	}
+	specialExtras = map[string]bool{
+		"edition": true, "ed": true, "features": true, "extras": true,
+		"bonus": true, "included": true,
+	}
+)
+
+// namesSpecial reports whether what follows a season token names one special
+// by its title rather than a pack. Only the segment up to the first technical
+// tag is read: it must hold the word "special" and another title word. A pack
+// that ships its specials says so with a joiner or a bracket before the word
+// ("S01 + Special", "S02 [BD + Special]"), another season token or a complete
+// tag, and a word after it can make it a tag ("Special Edition"). Parse keeps
+// a run of episodes ("S01.Special.E01-E10") a pack before asking.
+func namesSpecial(rest string) bool {
+	seg := rest[:techIndex(rest)]
+	m := specialWordRe.FindStringSubmatchIndex(seg)
+	if m == nil || seasonTokenRe.MatchString(seg) ||
+		completePackRe.MatchString(seg) ||
+		strings.ContainsAny(seg[:m[2]], "+&([{") {
+		return false
+	}
+	before := splitWords(strings.ToLower(seg[:m[2]]))
+	after := splitWords(strings.ToLower(seg[m[3]:]))
+	joiner := func(w string) bool { return specialJoiners[w] }
+	extra := func(w string) bool { return specialExtras[w] }
+	if slices.ContainsFunc(before, joiner) || slices.ContainsFunc(after, extra) {
+		return false
+	}
+	return slices.ContainsFunc(append(before, after...), func(w string) bool {
+		return !isNonGroupTag(w)
+	})
+}
+
+// splitWords splits s at everything but letters, digits and the marks that
+// belong to a letter.
+func splitWords(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r)
+	})
+}
+
+// techIndex is where the first resolution, source or codec tag starts in s,
+// len(s) when it holds none.
+func techIndex(s string) int {
+	cut := len(s)
+	for _, re := range []*regexp.Regexp{resolutionRe, sourceRe, codecRe} {
+		if m := re.FindStringIndex(s); m != nil && m[0] < cut {
+			cut = m[0]
+		}
+	}
+	return cut
+}
+
+// firstReleaseMarker finds the end of the title portion before considering years.
+func firstReleaseMarker(filename string, r ParseResult) int {
+	cutPos := len(filename)
 
 	// A pack has no SxxExx to cut at, so fall back to the bare season token.
 	// Without it the cut lands on the resolution instead and the season plus
@@ -583,7 +701,10 @@ func extractTitle(filename string, r ParseResult, yearIdx int) string {
 		}
 	}
 
-	title := filename[:cutPos]
+	return cutPos
+}
+
+func cleanReleaseTitle(title string) string {
 	title = strings.NewReplacer(".", " ", "_", " ").Replace(title)
 	// Cut lands just before the year/resolution token, which is usually
 	// preceded by an opening bracket (e.g. "Title (2016)") — trim the dangling

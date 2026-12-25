@@ -22,6 +22,7 @@ import (
 	"github.com/datahearth/streamline/ent/season"
 	"github.com/datahearth/streamline/ent/track"
 	"github.com/datahearth/streamline/ent/tvshow"
+	"github.com/datahearth/streamline/internal/buildinfo"
 	"github.com/datahearth/streamline/internal/ffmpeg"
 	"github.com/datahearth/streamline/internal/library"
 	"github.com/datahearth/streamline/internal/utils/numeric"
@@ -86,6 +87,9 @@ type CreateDownloadRecordParams struct {
 	// EpisodeID is the anchor; EpisodeIDs the rest of what the download is
 	// for. The anchor is linked whether or not it is listed here.
 	EpisodeIDs []uint32
+	// Scope is what a TV record covers: an episode, a season or the series.
+	// Empty leaves the column unset.
+	Scope downloadrecord.Scope
 	// Zero value resolves to the schema default (skipped).
 	SelectionState downloadrecord.SelectionState
 	// The keep-set behind an "applied" SelectionState, stored at create so a
@@ -100,13 +104,27 @@ type CreateDownloadRecordParams struct {
 	// Set when the record is born completed — an adoption of a torrent whose
 	// file is already the library's. Nil otherwise; the importer stamps it.
 	ImportedAt *time.Time
+	// Automatic marks a release an automatic search or feed picked;
+	// Replacements is how many stalled downloads in a row it follows.
+	Automatic    bool
+	Replacements uint8
 }
 
 func (db *DB) CreateDownloadRecord(
 	ctx context.Context,
 	p CreateDownloadRecordParams,
 ) (*ent.DownloadRecord, error) {
-	b := db.client.DownloadRecord.Create().
+	return createDownloadRecord(ctx, db.client, p)
+}
+
+func createDownloadRecord(
+	ctx context.Context,
+	c *ent.Client,
+	p CreateDownloadRecordParams,
+) (*ent.DownloadRecord, error) {
+	b := c.DownloadRecord.Create().
+		SetAutomatic(p.Automatic).
+		SetReplacements(p.Replacements).
 		SetNillableImportedAt(p.ImportedAt).
 		SetTitle(p.Title).
 		SetSize(p.Size).
@@ -146,6 +164,9 @@ func (db *DB) CreateDownloadRecord(
 		b = b.SetAnchorEpisodeID(p.EpisodeID).AddEpisodeIDs(p.EpisodeID)
 	}
 	b = b.AddEpisodeIDs(p.EpisodeIDs...)
+	if p.Scope != "" {
+		b = b.SetScope(p.Scope)
+	}
 	if p.SelectionState != "" {
 		b = b.SetSelectionState(p.SelectionState)
 	}
@@ -287,12 +308,18 @@ func (db *DB) IdentifyDownloadRecord(
 	ctx context.Context,
 	id, movieID, episodeID uint32,
 	episodeIDs []uint32,
+	scope downloadrecord.Scope,
 	reason string,
 ) error {
 	q := db.client.DownloadRecord.UpdateOneID(id).
 		SetFailureReason(reason).
 		ClearEpisodes().
 		AddEpisodeIDs(episodeIDs...)
+	if scope != "" {
+		q = q.SetScope(scope)
+	} else {
+		q = q.ClearScope()
+	}
 	if movieID != 0 {
 		q = q.SetMovieID(movieID)
 	}
@@ -417,6 +444,9 @@ func (db *DB) FindPendingDownloadRecordByID(
 		WithAnchorEpisode(func(q *ent.EpisodeQuery) {
 			q.WithSeason(func(sq *ent.SeasonQuery) { sq.WithTvShow() })
 		}).
+		// How many episodes the proposal is for decides how its preview
+		// matches files, as it decides for the import.
+		WithEpisodes().
 		WithAlbum().
 		WithBook().
 		Only(ctx)
@@ -518,7 +548,15 @@ func (db *DB) UpdateDownloadRecordStatus(
 	id uint32,
 	status downloadrecord.Status,
 ) error {
-	return db.client.DownloadRecord.UpdateOneID(id).SetStatus(status).Exec(ctx)
+	return db.client.DownloadRecord.UpdateOneID(id).
+		// The monitor moves records on from a listing it read earlier, and a
+		// stalled one may have been refused since, its torrent on its way out.
+		Where(downloadrecord.Not(downloadrecord.And(
+			downloadrecord.Rejected(true),
+			downloadrecord.StatusEQ(downloadrecord.StatusFailed),
+		))).
+		SetStatus(status).
+		Exec(ctx)
 }
 
 // FailDownloadRecord fails a record whose torrent the client already took:
@@ -632,6 +670,9 @@ type RecordImportSuccessParams struct {
 	File     MediaFileRow
 	// QueueTranscode rides the same tx as the MediaFile create.
 	QueueTranscode bool
+	// ReplacedFileIDs are the movie's prior MediaFile rows, deleted in the
+	// same tx that records their replacement.
+	ReplacedFileIDs []uint32
 }
 
 type MediaFileRow struct {
@@ -652,7 +693,8 @@ type RecordImportFailureParams struct {
 	// it. A movie flips to failed. An episode flips back to wanted so the next
 	// search re-grabs it, unless it already holds a media file.
 	// AlbumID, and each of PackAlbumIDs for a discography pack: an album still
-	// downloading goes to available when it holds every track, else to failed.
+	// downloading goes to available when it holds every monitored track, else
+	// to failed.
 	// Requeue sends it to wanted instead. An upload's failure sets it: failed
 	// exists to keep the searches off a bad release, and a bad upload is no
 	// reason for them to stop looking.
@@ -702,6 +744,9 @@ func (db *DB) FindImportingDownloadRecordByID(
 		).
 		WithMovie().
 		WithAnchorEpisode(withEpisodeContext).
+		// A record taken for one special matches its files by title; one for
+		// several goes by number.
+		WithEpisodes().
 		WithBook(withBookContext).
 		WithAlbum(withAlbumContext).
 		WithArtist().
@@ -738,7 +783,8 @@ func (db *DB) FindDownloadRecordByID(
 }
 
 // HoldDownloadRecord flips an importing record to held with the reasons the
-// verifier produced, stopping the import until a user resolves it.
+// verifier produced, stopping the import until a user resolves it. The record
+// is stamped with the running build, so the next build checks it again.
 func (db *DB) HoldDownloadRecord(
 	ctx context.Context,
 	id uint32,
@@ -747,7 +793,76 @@ func (db *DB) HoldDownloadRecord(
 	return db.client.DownloadRecord.UpdateOneID(id).
 		SetStatus(downloadrecord.StatusHeld).
 		SetHoldReasons(reasons).
+		SetHeldBuild(buildinfo.ID()).
+		ClearReverifiedReasons().
 		Exec(ctx)
+}
+
+// ListHeldRecordsFromOtherBuilds returns the held records no importer of build
+// held: held by another build, or before holds were stamped. Each carries its
+// movie and anchor episode.
+func (db *DB) ListHeldRecordsFromOtherBuilds(
+	ctx context.Context,
+	build string,
+) ([]*ent.DownloadRecord, error) {
+	recs, err := db.client.DownloadRecord.Query().
+		Where(
+			downloadrecord.StatusEQ(downloadrecord.StatusHeld),
+			downloadrecord.Or(
+				downloadrecord.HeldBuildIsNil(),
+				downloadrecord.HeldBuildNEQ(build),
+			),
+		).
+		WithMovie().
+		WithAnchorEpisode().
+		All(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list held records from other builds: %w", err)
+	}
+	return recs, nil
+}
+
+// RecordTargetHasFile reports whether the title a record imports into holds a
+// present file: its movie, any episode it covers, a track of its album or of
+// any album of its pack, its track, or its book (in bookKind's slot when the
+// record names one).
+func (db *DB) RecordTargetHasFile(
+	ctx context.Context,
+	id uint32,
+	bookKind downloadrecord.BookKind,
+) (bool, error) {
+	rec := downloadrecord.ID(id)
+	bookFile := mediafile.HasBookWith(book.HasDownloadRecordsWith(rec))
+	if bookKind != "" {
+		bookFile = mediafile.And(
+			bookFile,
+			mediafile.BookKindEQ(mediafile.BookKind(bookKind)),
+		)
+	}
+	ok, err := db.client.MediaFile.Query().
+		Where(
+			mediafile.MissingSinceIsNil(),
+			mediafile.Or(
+				mediafile.HasMovieWith(movie.HasDownloadRecordsWith(rec)),
+				mediafile.HasEpisodeWith(episode.Or(
+					episode.HasDownloadRecordsWith(rec),
+					episode.HasAnchoredDownloadRecordsWith(rec),
+				)),
+				mediafile.HasTrackWith(track.Or(
+					track.HasDownloadRecordsWith(rec),
+					track.HasAlbumWith(album.Or(
+						album.HasDownloadRecordsWith(rec),
+						album.HasPackRecordsWith(rec),
+					)),
+				)),
+				bookFile,
+			),
+		).
+		Exist(ctx)
+	if err != nil {
+		return false, fmt.Errorf("check record target files: %w", err)
+	}
+	return ok, nil
 }
 
 // HoldDownloadingRecord holds a downloading record with reasons, filtered on
@@ -858,12 +973,15 @@ func (db *DB) FindHeldDownloadRecordByID(
 // ReleaseHeldDownloadRecord flips a held record back to importing with
 // verification bypassed, so the importer's re-run imports it as-is. Non-nil
 // tracks or folders replace the album's or the pack's matching on that run.
+// Filtered on held: a record that moved on meanwhile (a re-verify by the boot
+// pass included) is a not-found error.
 func (db *DB) ReleaseHeldDownloadRecord(
 	ctx context.Context,
 	id uint32,
 	tracks, folders map[string]uint32,
 ) error {
 	update := db.client.DownloadRecord.UpdateOneID(id).
+		Where(downloadrecord.StatusEQ(downloadrecord.StatusHeld)).
 		SetStatus(downloadrecord.StatusImporting).
 		SetVerificationBypassed(true).
 		ClearHoldReasons()
@@ -876,20 +994,55 @@ func (db *DB) ReleaseHeldDownloadRecord(
 	return update.Exec(ctx)
 }
 
+// ReverifyHeldDownloadRecord flips a held record back to importing with its
+// reasons cleared and verification on, so the importer's re-run checks the
+// files again and imports or holds them on today's rules. The reasons it was
+// held for stay as reverified_reasons until the re-run ends. Filtered on held
+// and on the build that held it as it was read (heldBuild, empty for an
+// unstamped hold), so a record resolved or held again in the meantime is left
+// alone. Reports whether it moved.
+func (db *DB) ReverifyHeldDownloadRecord(
+	ctx context.Context,
+	id uint32,
+	heldBuild string,
+	reasons []schema.HoldReason,
+) (bool, error) {
+	sameBuild := downloadrecord.HeldBuildEQ(heldBuild)
+	if heldBuild == "" {
+		sameBuild = downloadrecord.Or(sameBuild, downloadrecord.HeldBuildIsNil())
+	}
+	err := db.client.DownloadRecord.UpdateOneID(id).
+		Where(downloadrecord.StatusEQ(downloadrecord.StatusHeld), sameBuild).
+		SetStatus(downloadrecord.StatusImporting).
+		SetVerificationBypassed(false).
+		ClearHoldReasons().
+		SetReverifiedReasons(reasons).
+		Exec(ctx)
+	if ent.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reverify held record: %w", err)
+	}
+	return true, nil
+}
+
 // FailHeldDownloadRecord finalizes a held record the user rejected, and marks
 // it rejected: RejectedReleases reads it back so the automatic grab paths
 // never take the same release for the same item again. requeue
 // reverts the movie to wanted so a search finds a replacement; without it the
-// movie stays failed, the user having judged the release themselves. Episodes
+// movie stays failed, the user having judged the release themselves. A movie
+// that holds its file is available either way (settleRejectedMovie). Episodes
 // revert to wanted either way, mirroring RecordImportFailure, every episode a
 // pack left in flight included (settleRecordEpisodes) — unless the
 // episode still holds a file: an upgrade grab anchors its record on an
 // episode it was replacing, and rejecting the replacement leaves that file in
 // place, so "wanted" would claim we have nothing. Albums follow the movie rule,
-// except that one holding every track goes back to available.
+// except that one holding every monitored track goes back to available.
 func (db *DB) FailHeldDownloadRecord(
 	ctx context.Context,
 	id uint32,
+	why downloadrecord.RejectedReason,
 	reason string,
 	requeue bool,
 ) error {
@@ -897,7 +1050,7 @@ func (db *DB) FailHeldDownloadRecord(
 	if err != nil {
 		return err
 	}
-	return db.rejectRecord(ctx, rec, reason, requeue)
+	return db.rejectRecord(ctx, rec, why, reason, requeue)
 }
 
 // RejectDownloadingRecord fails a record still downloading as rejected and
@@ -906,12 +1059,38 @@ func (db *DB) FailHeldDownloadRecord(
 func (db *DB) RejectDownloadingRecord(
 	ctx context.Context,
 	id uint32,
+	why downloadrecord.RejectedReason,
 	reason string,
+) error {
+	return db.rejectLiveRecord(
+		ctx, id, why, reason, downloadrecord.StatusDownloading,
+	)
+}
+
+// RejectCancelledRecord is RejectDownloadingRecord for a download a person
+// cancelled and blocked, which its import may already have picked up.
+func (db *DB) RejectCancelledRecord(
+	ctx context.Context,
+	id uint32,
+	reason string,
+) error {
+	return db.rejectLiveRecord(
+		ctx, id, downloadrecord.RejectedReasonByHand, reason,
+		downloadrecord.StatusDownloading, downloadrecord.StatusImporting,
+	)
+}
+
+func (db *DB) rejectLiveRecord(
+	ctx context.Context,
+	id uint32,
+	why downloadrecord.RejectedReason,
+	reason string,
+	from ...downloadrecord.Status,
 ) error {
 	rec, err := db.client.DownloadRecord.Query().
 		Where(
 			downloadrecord.ID(id),
-			downloadrecord.StatusEQ(downloadrecord.StatusDownloading),
+			downloadrecord.StatusIn(from...),
 		).
 		WithMovie().
 		WithAnchorEpisode(withEpisodeContext).
@@ -922,7 +1101,7 @@ func (db *DB) RejectDownloadingRecord(
 	if err != nil {
 		return err
 	}
-	return db.rejectRecord(ctx, rec, reason, true)
+	return db.rejectRecord(ctx, rec, why, reason, true)
 }
 
 // ListDownloadingAlbumRecords returns the album records still downloading,
@@ -943,34 +1122,49 @@ func (db *DB) ListDownloadingAlbumRecords(
 func (db *DB) rejectRecord(
 	ctx context.Context,
 	rec *ent.DownloadRecord,
+	why downloadrecord.RejectedReason,
 	reason string,
 	requeue bool,
+) error {
+	return db.rejectRecordAnd(ctx, rec, why, reason, requeue, nil)
+}
+
+// rejectRecordAnd is rejectRecord with more to write in its transaction.
+func (db *DB) rejectRecordAnd(
+	ctx context.Context,
+	rec *ent.DownloadRecord,
+	why downloadrecord.RejectedReason,
+	reason string,
+	requeue bool,
+	also func(c *ent.Client) error,
 ) error {
 	id := rec.ID
 	tx, err := db.client.Tx(ctx)
 	if err != nil {
 		return err
 	}
+	// Filtered on the status rec was read in: a record that moved on since
+	// is a not-found error, and nothing is rejected.
 	if err := tx.DownloadRecord.UpdateOneID(id).
+		Where(downloadrecord.StatusEQ(rec.Status)).
 		SetStatus(downloadrecord.StatusFailed).
 		SetFailureReason(reason).
 		SetRejected(true).
+		SetRejectedAt(time.Now()).
+		SetRejectedReason(why).
+		// Its files go with its torrent, so no later retry may look for them.
+		ClearSavePath().
 		ClearHoldReasons().
 		Exec(ctx); err != nil {
 		tx.Rollback()
 		return fmt.Errorf("update download record: %w", err)
 	}
 	if rec.Edges.Movie != nil {
-		status := movie.StatusFailed
-		if requeue {
-			status = movie.StatusWanted
-		}
-		if err := tx.Movie.UpdateOneID(rec.Edges.Movie.ID).
-			SetStatus(status).
-			SetFailureReason(reason).
-			Exec(ctx); err != nil {
+		if err := settleRejectedMovie(
+			ctx, tx, rec.Edges.Movie.ID, reason, requeue,
+		); err != nil {
 			tx.Rollback()
-			return fmt.Errorf("update movie: %w", err)
+			return err
 		}
 	}
 	if rec.Edges.AnchorEpisode != nil {
@@ -978,6 +1172,9 @@ func (db *DB) rejectRecord(
 			Where(
 				episode.ID(rec.Edges.AnchorEpisode.ID),
 				episode.Not(episode.HasMediaFiles()),
+				episode.Not(episode.HasDownloadRecordsWith(
+					downloadrecord.StatusIn(inFlightRecordStatuses...),
+				)),
 			).
 			SetStatus(episode.StatusWanted).
 			Save(ctx); err != nil {
@@ -1006,22 +1203,77 @@ func (db *DB) rejectRecord(
 		tx.Rollback()
 		return err
 	}
+	if also != nil {
+		if err := also(tx.Client()); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
-// completeAlbum is an album whose every track holds a file. One with no track
-// rows yet is not complete.
+// settleRejectedMovie gives a movie the status it has without the release just
+// rejected. Another download in flight for it keeps it as it is, and a file on
+// disk makes it available: the rejected release was an upgrade, and "wanted"
+// or "failed" would have the missing search fetch what the library holds. The
+// caller has already moved the rejected record out of flight.
+func settleRejectedMovie(
+	ctx context.Context,
+	tx *ent.Tx,
+	movieID uint32,
+	reason string,
+	requeue bool,
+) error {
+	live, err := tx.DownloadRecord.Query().
+		Where(
+			downloadrecord.HasMovieWith(movie.ID(movieID)),
+			downloadrecord.StatusIn(inFlightRecordStatuses...),
+		).
+		Exist(ctx)
+	if err != nil {
+		return fmt.Errorf("check the movie's other downloads: %w", err)
+	}
+	if live {
+		return nil
+	}
+	files, err := tx.MediaFile.Query().
+		Where(mediafile.HasMovieWith(movie.ID(movieID))).
+		All(ctx)
+	if err != nil {
+		return fmt.Errorf("check media files: %w", err)
+	}
+	u := tx.Movie.UpdateOneID(movieID)
+	switch {
+	case len(PresentFiles(files)) > 0:
+		u = u.SetStatus(movie.StatusAvailable).SetFailureReason("")
+	case requeue:
+		u = u.SetStatus(movie.StatusWanted).SetFailureReason(reason)
+	default:
+		u = u.SetStatus(movie.StatusFailed).SetFailureReason(reason)
+	}
+	if err := u.Exec(ctx); err != nil {
+		return fmt.Errorf("update movie: %w", err)
+	}
+	return nil
+}
+
+// completeAlbum is an album whose every monitored track holds a file. One with
+// no track rows yet is not complete.
 func completeAlbum() predicate.Album {
 	return album.And(
 		album.HasTracks(),
-		album.Not(album.HasTracksWith(track.Not(track.HasMediaFiles()))),
+		album.Not(album.HasTracksWith(
+			track.Monitored(true),
+			track.Not(track.HasMediaFiles()),
+		)),
 	)
 }
 
-// settleFailedAlbums moves the downloading albums of a record that failed: one
-// holding every track back to available, any other to failed with the reason,
-// or to wanted when requeue. A partial album goes to failed rather than wanted
-// because the missing search would grab the same release again.
+// settleFailedAlbums moves the downloading albums of a record that failed, but
+// for those another download in flight still covers: one
+// holding every monitored track back to available, any other to failed with
+// the reason, or to wanted when requeue. A partial album goes to failed rather
+// than wanted because the missing search would grab the same release again.
 func settleFailedAlbums(
 	ctx context.Context,
 	tx *ent.Tx,
@@ -1032,9 +1284,12 @@ func settleFailedAlbums(
 	if len(ids) == 0 {
 		return nil
 	}
+	inFlight := downloadrecord.StatusIn(inFlightRecordStatuses...)
 	downloading := album.And(
 		album.IDIn(ids...),
 		album.StatusEQ(album.StatusDownloading),
+		album.Not(album.HasDownloadRecordsWith(inFlight)),
+		album.Not(album.HasPackRecordsWith(inFlight)),
 	)
 	if err := tx.Album.Update().
 		Where(downloading, completeAlbum()).
@@ -1055,14 +1310,21 @@ func settleFailedAlbums(
 	return nil
 }
 
-// RecordImportSuccess writes MediaFile row, flips DownloadRecord to completed,
-// flips Movie to available — all in one tx. On error, caller retries.
+// RecordImportSuccess deletes the replaced rows, writes the MediaFile row,
+// flips DownloadRecord to completed and Movie to available — all in one tx.
+// On error nothing is written: the importer takes the placed file back out,
+// puts the replaced files back and counts a failed attempt, or fails the
+// import when taking the file out cannot be proven safe.
 func (db *DB) RecordImportSuccess(
 	ctx context.Context,
 	p RecordImportSuccessParams,
 ) error {
 	tx, err := db.client.Tx(ctx)
 	if err != nil {
+		return err
+	}
+	if err := deleteReplacedFiles(ctx, tx, p.ReplacedFileIDs); err != nil {
+		tx.Rollback()
 		return err
 	}
 
@@ -1091,6 +1353,7 @@ func (db *DB) RecordImportSuccess(
 	}
 	if err := tx.DownloadRecord.UpdateOneID(p.RecordID).
 		SetStatus(downloadrecord.StatusCompleted).
+		ClearReverifiedReasons().
 		SetImportedAt(time.Now()).
 		SetFailureReason("").
 		Exec(ctx); err != nil {
@@ -1113,18 +1376,31 @@ type RecordEpisodeImportSuccessParams struct {
 	File      MediaFileRow
 	// QueueTranscode rides the same tx as the MediaFile create.
 	QueueTranscode bool
+	// ReplacedFileIDs are the episode's prior MediaFile rows, deleted in the
+	// same tx that records their replacement.
+	ReplacedFileIDs []uint32
+	// KeepRecord leaves the record as it is: one file of a season pack was
+	// imported and the record completes only when every planned file is done
+	// (CompleteSeasonPackRecord).
+	KeepRecord bool
 }
 
 // RecordEpisodeImportSuccess mirrors RecordImportSuccess for the TV path:
-// writes the MediaFile (owned by the episode), flips the DownloadRecord to
-// completed, and marks the Episode available — all in one tx. Used per-file so
-// a season pack records each matched episode independently.
+// deletes the replaced rows, writes the MediaFile (owned by the episode),
+// flips the DownloadRecord to completed unless KeepRecord, and marks the
+// Episode available — all in one tx. A season pack calls it once per matched
+// file with KeepRecord, so a failure on a later file still finds the record
+// importing.
 func (db *DB) RecordEpisodeImportSuccess(
 	ctx context.Context,
 	p RecordEpisodeImportSuccessParams,
 ) error {
 	tx, err := db.client.Tx(ctx)
 	if err != nil {
+		return err
+	}
+	if err := deleteReplacedFiles(ctx, tx, p.ReplacedFileIDs); err != nil {
+		tx.Rollback()
 		return err
 	}
 	ec := applyParsed(tx.MediaFile.Create().
@@ -1150,13 +1426,16 @@ func (db *DB) RecordEpisodeImportSuccess(
 			return fmt.Errorf("queue transcode job: %w", err)
 		}
 	}
-	if err := tx.DownloadRecord.UpdateOneID(p.RecordID).
-		SetStatus(downloadrecord.StatusCompleted).
-		SetImportedAt(time.Now()).
-		SetFailureReason("").
-		Exec(ctx); err != nil {
-		tx.Rollback()
-		return fmt.Errorf("update download record: %w", err)
+	if !p.KeepRecord {
+		if err := tx.DownloadRecord.UpdateOneID(p.RecordID).
+			SetStatus(downloadrecord.StatusCompleted).
+			ClearReverifiedReasons().
+			SetImportedAt(time.Now()).
+			SetFailureReason("").
+			Exec(ctx); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("update download record: %w", err)
+		}
 	}
 	if err := tx.Episode.UpdateOneID(p.EpisodeID).
 		SetStatus(episode.StatusAvailable).
@@ -1165,6 +1444,50 @@ func (db *DB) RecordEpisodeImportSuccess(
 		return fmt.Errorf("update episode: %w", err)
 	}
 	return tx.Commit()
+}
+
+// CompleteSeasonPackRecord completes a season pack's record once every file
+// its import planned is in the library, and walks the episodes the record
+// still holds in flight back off it (settleRecordEpisodes): the ones the pack
+// had no file for return to wanted in the same transaction.
+func (db *DB) CompleteSeasonPackRecord(
+	ctx context.Context,
+	recordID uint32,
+) error {
+	tx, err := db.client.Tx(ctx)
+	if err != nil {
+		return err
+	}
+	if err := tx.DownloadRecord.UpdateOneID(recordID).
+		SetStatus(downloadrecord.StatusCompleted).
+		ClearReverifiedReasons().
+		SetImportedAt(time.Now()).
+		SetFailureReason("").
+		Exec(ctx); err != nil {
+		tx.Rollback()
+		return fmt.Errorf("update download record: %w", err)
+	}
+	if err := settleRecordEpisodes(ctx, tx, recordID); err != nil {
+		tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// deleteReplacedFiles removes the rows an import replaces. An id already gone
+// is no error: the drift check removes a missing file's row when its wait
+// ends, and that can land between the import listing the row and recording
+// its replacement.
+func deleteReplacedFiles(ctx context.Context, tx *ent.Tx, ids []uint32) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := tx.MediaFile.Delete().
+		Where(mediafile.IDIn(ids...)).
+		Exec(ctx); err != nil {
+		return fmt.Errorf("delete replaced media files: %w", err)
+	}
+	return nil
 }
 
 type RecordAlbumImportSuccessParams struct {
@@ -1178,7 +1501,7 @@ type RecordAlbumImportSuccessParams struct {
 
 // RecordAlbumImportSuccess is the album twin of RecordEpisodeImportSuccess:
 // one MediaFile per imported track, the record completed, and the album
-// available once every track holds a file. Otherwise it goes back to wanted,
+// available once every monitored track holds a file. Otherwise it goes back to wanted,
 // leaving downloading so the missing tracks are searchable again.
 //
 // Not adoptAlbumFiles: that writes source=orphan and refuses to move an album
@@ -1208,6 +1531,7 @@ func (db *DB) RecordAlbumImportSuccess(
 	if !p.KeepRecord {
 		if err := tx.DownloadRecord.UpdateOneID(p.RecordID).
 			SetStatus(downloadrecord.StatusCompleted).
+			ClearReverifiedReasons().
 			SetImportedAt(time.Now()).
 			SetFailureReason("").
 			Exec(ctx); err != nil {
@@ -1218,6 +1542,7 @@ func (db *DB) RecordAlbumImportSuccess(
 	bare, err := tx.Track.Query().
 		Where(
 			track.HasAlbumWith(album.ID(p.AlbumID)),
+			track.Monitored(true),
 			track.Not(track.HasMediaFiles()),
 		).
 		Exist(ctx)
@@ -1262,6 +1587,7 @@ func (db *DB) CompletePackRecord(
 	}
 	if err := tx.DownloadRecord.UpdateOneID(recordID).
 		SetStatus(downloadrecord.StatusCompleted).
+		ClearReverifiedReasons().
 		SetImportedAt(time.Now()).
 		SetFailureReason("").
 		Exec(ctx); err != nil {
@@ -1305,13 +1631,9 @@ func (db *DB) RecordBookImportSuccess(
 	if err != nil {
 		return err
 	}
-	if len(p.ReplacedFileIDs) > 0 {
-		if _, err := tx.MediaFile.Delete().
-			Where(mediafile.IDIn(p.ReplacedFileIDs...)).
-			Exec(ctx); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("delete replaced media files: %w", err)
-		}
+	if err := deleteReplacedFiles(ctx, tx, p.ReplacedFileIDs); err != nil {
+		tx.Rollback()
+		return err
 	}
 	for _, f := range p.Files {
 		c := applyParsed(tx.MediaFile.Create().
@@ -1332,6 +1654,7 @@ func (db *DB) RecordBookImportSuccess(
 	}
 	if err := tx.DownloadRecord.UpdateOneID(p.RecordID).
 		SetStatus(downloadrecord.StatusCompleted).
+		ClearReverifiedReasons().
 		SetImportedAt(time.Now()).
 		SetFailureReason("").
 		Exec(ctx); err != nil {
@@ -1372,17 +1695,38 @@ func (db *DB) RecordImportFailure(
 
 	u := tx.DownloadRecord.UpdateOneID(p.RecordID).SetImportAttempts(p.Attempts)
 	if p.Terminal {
-		u = u.SetStatus(downloadrecord.StatusFailed).SetFailureReason(p.Reason)
+		u = u.SetStatus(downloadrecord.StatusFailed).
+			SetFailureReason(p.Reason).
+			ClearReverifiedReasons()
 	}
 	if err := u.Exec(ctx); err != nil {
 		tx.Rollback()
 		return fmt.Errorf("update download record: %w", err)
 	}
 	if p.Terminal && p.MovieID != 0 {
-		if err := tx.Movie.UpdateOneID(p.MovieID).
+		// A movie that holds a file is still available: the failed record was
+		// another release for it (an upgrade, or a hold re-verified after the
+		// movie was filled by hand). Filtered on importing, so a movie another
+		// record is downloading keeps that status.
+		hasFile, err := tx.MediaFile.Query().
+			Where(
+				mediafile.HasMovieWith(movie.ID(p.MovieID)),
+				mediafile.MissingSinceIsNil(),
+			).
+			Exist(ctx)
+		if err != nil {
+			tx.Rollback()
+			return fmt.Errorf("check movie media files: %w", err)
+		}
+		u := tx.Movie.UpdateOneID(p.MovieID).
 			SetStatus(movie.StatusFailed).
-			SetFailureReason(p.Reason).
-			Exec(ctx); err != nil {
+			SetFailureReason(p.Reason)
+		if hasFile {
+			u = tx.Movie.UpdateOneID(p.MovieID).
+				Where(movie.StatusEQ(movie.StatusImporting)).
+				SetStatus(movie.StatusAvailable)
+		}
+		if err := u.Exec(ctx); err != nil && !ent.IsNotFound(err) {
 			tx.Rollback()
 			return fmt.Errorf("update movie: %w", err)
 		}
@@ -1514,13 +1858,14 @@ func (db *DB) MarkWantedRecordEpisodesImporting(
 // wanted episode is usually none of a running grab's business — here "wanted"
 // is precisely what this record's own failure wrote.
 //
-// A rejected record loses the mark: retrying it is the user taking the
-// rejection back, and the release is once again one a search may grab.
+// A rejected record is a not-found: its torrent went with its files when it
+// was rejected, so the import would find nothing and only lift the block.
 func (db *DB) RetryFailedDownloadRecord(ctx context.Context, id uint32) error {
 	rec, err := db.client.DownloadRecord.Query().
 		Where(
 			downloadrecord.ID(id),
 			downloadrecord.StatusEQ(downloadrecord.StatusFailed),
+			downloadrecord.Rejected(false),
 		).
 		WithMovie().
 		WithAlbum().
@@ -1538,7 +1883,7 @@ func (db *DB) RetryFailedDownloadRecord(ctx context.Context, id uint32) error {
 		SetStatus(downloadrecord.StatusImporting).
 		SetImportAttempts(0).
 		SetFailureReason("").
-		SetRejected(false).
+		ClearReverifiedReasons().
 		Exec(ctx); err != nil {
 		tx.Rollback()
 		return fmt.Errorf("update download record: %w", err)
@@ -1586,7 +1931,8 @@ func (db *DB) RetryFailedDownloadRecord(ctx context.Context, id uint32) error {
 
 // DeleteCompletedDownloadRecordsBefore deletes records whose status is
 // completed and whose imported_at is older than cutoff, sparing any whose
-// torrent_hash is in keepHashes. Returns the number of rows deleted.
+// torrent_hash is in keepHashes and every blocked release. Returns the number of
+// rows deleted.
 func (db *DB) DeleteCompletedDownloadRecordsBefore(
 	ctx context.Context,
 	cutoff time.Time,
@@ -1595,6 +1941,7 @@ func (db *DB) DeleteCompletedDownloadRecordsBefore(
 	return db.client.DownloadRecord.Delete().Where(sparingHashes(keepHashes,
 		downloadrecord.StatusEQ(downloadrecord.StatusCompleted),
 		downloadrecord.ImportedAtLT(cutoff),
+		downloadrecord.Rejected(false),
 	)...).Exec(ctx)
 }
 
@@ -1640,6 +1987,24 @@ func (db *DB) SetDownloadRecordSavePath(
 	path string,
 ) error {
 	return db.client.DownloadRecord.UpdateOneID(id).SetSavePath(path).Exec(ctx)
+}
+
+// SetDownloadRecordIdle saves how far a download got and how long it has gone
+// without receiving anything. A record that left "downloading" is not touched.
+func (db *DB) SetDownloadRecordIdle(
+	ctx context.Context,
+	id uint32,
+	progressBytes int64,
+	idleSeconds uint32,
+) error {
+	return db.client.DownloadRecord.Update().
+		Where(
+			downloadrecord.ID(id),
+			downloadrecord.StatusEQ(downloadrecord.StatusDownloading),
+		).
+		SetProgressBytes(progressBytes).
+		SetIdleSeconds(idleSeconds).
+		Exec(ctx)
 }
 
 // CountLiveDownloadRecords counts records whose save_path something will
@@ -1979,6 +2344,22 @@ type DownloadHistoryResult struct {
 	Total int
 }
 
+// withHistoryEdges loads what a history row names its title from.
+func withHistoryEdges(q *ent.DownloadRecordQuery) *ent.DownloadRecordQuery {
+	return q.
+		WithMovie().
+		WithAnchorEpisode(func(q *ent.EpisodeQuery) {
+			q.WithSeason(func(sq *ent.SeasonQuery) { sq.WithTvShow() })
+		}).
+		WithAlbum(func(q *ent.AlbumQuery) { q.WithArtist() }).
+		WithTrack().
+		WithArtist().
+		WithAlbums(func(q *ent.AlbumQuery) {
+			q.Select(album.FieldID, album.FieldTitle)
+		}).
+		WithBook(func(q *ent.BookQuery) { q.WithSeries() })
+}
+
 // ListDownloadHistory returns terminal records (completed or failed) newest
 // first, keyset-paginated on (update_time, id). Reuses the activity cursor
 // scheme.
@@ -1998,23 +2379,12 @@ func (db *DB) ListDownloadHistory(
 	if err != nil {
 		return nil, fmt.Errorf("download history: count: %w", err)
 	}
-	q := db.client.DownloadRecord.Query().
+	q := withHistoryEdges(db.client.DownloadRecord.Query()).
 		Where(terminal).
 		Order(
 			ent.Desc(downloadrecord.FieldUpdateTime),
 			ent.Desc(downloadrecord.FieldID),
-		).
-		WithMovie().
-		WithAnchorEpisode(func(q *ent.EpisodeQuery) {
-			q.WithSeason(func(sq *ent.SeasonQuery) { sq.WithTvShow() })
-		}).
-		WithAlbum(func(q *ent.AlbumQuery) { q.WithArtist() }).
-		WithTrack().
-		WithArtist().
-		WithAlbums(func(q *ent.AlbumQuery) {
-			q.Select(album.FieldID, album.FieldTitle)
-		}).
-		WithBook(func(q *ent.BookQuery) { q.WithSeries() })
+		)
 
 	if cursor != "" {
 		ts, id, err := decodeActivityCursor(cursor)
@@ -2052,7 +2422,8 @@ func (db *DB) DeleteDownloadRecord(ctx context.Context, id uint32) error {
 }
 
 // DeleteAllCompletedDownloadRecords removes every completed record (the
-// "Clear completed" action) but those whose torrent_hash is in keepHashes.
+// "Clear completed" action) but those whose torrent_hash is in keepHashes and
+// the blocked releases, which are the blocklist.
 // Returns the number of rows deleted.
 func (db *DB) DeleteAllCompletedDownloadRecords(
 	ctx context.Context,
@@ -2060,6 +2431,7 @@ func (db *DB) DeleteAllCompletedDownloadRecords(
 ) (int, error) {
 	return db.client.DownloadRecord.Delete().Where(sparingHashes(keepHashes,
 		downloadrecord.StatusEQ(downloadrecord.StatusCompleted),
+		downloadrecord.Rejected(false),
 	)...).Exec(ctx)
 }
 
@@ -2222,9 +2594,9 @@ func (db *DB) RevertOrphanedDownloadingEpisodes(
 // for albums and book slots: one left "downloading" with no in-flight record
 // covering it — the client refused the torrent, it was removed from the
 // Torrents page, or its record was purged — goes back to "wanted", or to
-// "available" when it holds every track. Only the import-failure path moved
-// them before, so every other way a record ended stranded the title, and the
-// searches skip anything downloading. Returns rows reverted.
+// "available" when it holds every monitored track. Only the import-failure
+// path moved them before, so every other way a record ended stranded the
+// title, and the searches skip anything downloading. Returns rows reverted.
 func (db *DB) RevertOrphanedDownloadingAlbumsAndBooks(
 	ctx context.Context,
 ) (int, error) {

@@ -3,6 +3,7 @@ package bittorrent
 import (
 	"bytes"
 	"context"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"os"
@@ -18,6 +19,8 @@ import (
 	"github.com/anacrolix/torrent/storage"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+
+	"golang.org/x/time/rate"
 
 	"github.com/datahearth/streamline/ent/torrentsession"
 	"github.com/datahearth/streamline/internal/config"
@@ -45,7 +48,6 @@ const engineBindIP = "127.0.0.1"
 func reserveListenPort() uint16 {
 	GinkgoHelper()
 	for range 100 {
-		//nolint:gosec // bounded 10000..29999, well inside uint16
 		port := uint16(10000 + rand.IntN(20000))
 		if portBindable(port) {
 			return port
@@ -78,6 +80,16 @@ func newSeeder(dir string) ([]byte, int) {
 }
 
 func newSeederOfSize(dir string, size int, pieceLen int64) ([]byte, int) {
+	GinkgoHelper()
+	b, port, _ := newLeavingSeeder(dir, size, pieceLen, nil)
+	return b, port
+}
+
+// newLeavingSeeder is newSeederOfSize with an optional upload limit and the
+// func that takes the seeder away.
+func newLeavingSeeder(
+	dir string, size int, pieceLen int64, limit *rate.Limiter,
+) ([]byte, int, func()) {
 	GinkgoHelper()
 	content := make([]byte, size)
 	for i := range content {
@@ -114,14 +126,18 @@ func newSeederOfSize(dir string, size int, pieceLen int64) ([]byte, int) {
 	// listener; the engine under test binds its own dual-stack socket.
 	cc.DisableIPv6 = !nettest.IPv6()
 	cc.Slogger = engineSlogger()
+	if limit != nil {
+		cc.UploadRateLimiter = limit
+	}
 	seeder, err := antorrent.NewClient(cc)
 	Expect(err).NotTo(HaveOccurred())
 	var st *antorrent.Torrent
-	DeferCleanup(func() { closeSeeder(seeder, st) })
+	leave := sync.OnceFunc(func() { closeSeeder(seeder, st) })
+	DeferCleanup(leave)
 	st, err = seeder.AddTorrent(&mi)
 	Expect(err).NotTo(HaveOccurred())
 	<-st.GotInfo()
-	return buf.Bytes(), seeder.LocalPort()
+	return buf.Bytes(), seeder.LocalPort(), leave
 }
 
 // newTCPOnlySeeder is newSeederOfSize with uTP turned off, so the only way a
@@ -205,13 +221,28 @@ func newEngineBoundTo(
 	bindInterface string,
 ) (*Engine, func()) {
 	GinkgoHelper()
+	return newEngineWith(ctx, store, map[string]any{
+		"download_dir":   dlDir,
+		"bind_interface": bindInterface,
+	})
+}
+
+// newEngineWith is newEngine over a builtin entry carrying entry's keys
+// besides the ones every spec's engine has.
+func newEngineWith(
+	ctx context.Context,
+	store db.Store,
+	entry map[string]any,
+) (*Engine, func()) {
+	GinkgoHelper()
+	client := map[string]any{
+		"name": "embedded", "client_type": "builtin",
+		"listen_port": int(reserveListenPort()), "bind_interface": engineBindIP,
+		"disable_dht": true, "enabled": true,
+	}
+	maps.Copy(client, entry)
 	configtest.Setup(map[string]any{
-		"download_clients": []map[string]any{{
-			"name": "embedded", "client_type": "builtin",
-			"download_dir": dlDir, "listen_port": int(reserveListenPort()),
-			"bind_interface": bindInterface, "disable_dht": true,
-			"enabled": true,
-		}},
+		"download_clients": []map[string]any{client},
 	})
 	e, err := New(ctx, store)
 	Expect(err).NotTo(HaveOccurred())
@@ -393,6 +424,55 @@ var _ = Describe("Engine download flow", Label("integration", "bittorrent"), fun
 		}
 	})
 
+	It("holds its byte count, still trying, once its only seeder leaves", func() {
+		seedDir := GinkgoT().TempDir()
+		b, port, leave := newLeavingSeeder(
+			seedDir, 4<<20, 64<<10, rate.NewLimiter(1<<20, 128<<10),
+		)
+		hash, err := engine.AddTorrent(ctx, download.TorrentSource{Bytes: b})
+		Expect(err).NotTo(HaveOccurred())
+		get := func() *download.Torrent {
+			GinkgoHelper()
+			t, err := engine.GetTorrent(ctx, hash)
+			Expect(err).NotTo(HaveOccurred())
+			return t
+		}
+		connectToSeeder(engine, hash, port)
+		Eventually(func() int64 { return get().Done }).
+			WithTimeout(15 * time.Second).WithPolling(20 * time.Millisecond).
+			Should(BeNumerically(">", 512<<10))
+
+		leave()
+		Eventually(func() download.TorrentStatus { return get().Status }).
+			WithTimeout(15 * time.Second).WithPolling(20 * time.Millisecond).
+			Should(Equal(download.StatusStalled))
+		left := get()
+		Expect(left.Done).To(BeNumerically("<", 4<<20))
+		Expect(left.Halted).To(BeFalse())
+		Consistently(func() int64 { return get().Done }).
+			WithTimeout(300 * time.Millisecond).Should(Equal(left.Done))
+
+		By("being halted while paused, and trying again once resumed")
+		Expect(engine.PauseTorrent(ctx, hash)).To(Succeed())
+		Expect(get().Halted).To(BeTrue())
+		Expect(get().Done).To(Equal(left.Done))
+		Expect(engine.ResumeTorrent(ctx, hash)).To(Succeed())
+		Eventually(func() bool { return get().Halted }).Should(BeFalse())
+	})
+
+	It("is trying while it fetches a magnet's metadata", func() {
+		hash, err := engine.AddTorrent(ctx, download.TorrentSource{
+			Magnet: "magnet:?xt=urn:btih:" +
+				"aabbccddeeff00112233445566778899aabbccde",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		t, err := engine.GetTorrent(ctx, hash)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(t.Status).To(Equal(download.StatusFetching))
+		Expect(t.Halted).To(BeFalse())
+		Expect(t.Size).To(BeZero())
+	})
+
 	It("downloads a torrent to completion and reports status", func() {
 		hash, err := engine.AddTorrent(ctx, download.TorrentSource{
 			Bytes: torrentBytes,
@@ -549,7 +629,15 @@ var _ = Describe("Engine download flow", Label("integration", "bittorrent"), fun
 			// Large enough to stop the download half way, and for the check
 			// of that half to outlast many 1ms polls.
 			checkBytes, checkPort := newSeederOfSize(seedDir, 128<<20, 256<<10)
-			checkEngine, closeCheck := newEngine(ctx, dlDir, store)
+			// Unlimited, loopback delivers the whole payload in about a second,
+			// faster than a loaded runner's hasher verifies it: by the time half
+			// is verified every byte is written, the close drops nothing, and
+			// the restart finds a complete download. Limited, the transfer
+			// stays behind the hasher.
+			checkEngine, closeCheck := newEngineWith(ctx, store, map[string]any{
+				"download_dir":      dlDir,
+				"max_download_kbps": 16 << 10,
+			})
 
 			hash, err := checkEngine.AddTorrent(ctx, download.TorrentSource{
 				Bytes: checkBytes,
@@ -566,7 +654,11 @@ var _ = Describe("Engine download flow", Label("integration", "bittorrent"), fun
 			Eventually(func() float64 {
 				t, terr := checkEngine.torrent(hash)
 				Expect(terr).NotTo(HaveOccurred())
-				return verifiedShare(t)
+				share := verifiedShare(t)
+				if share > 0.5 {
+					t.DisallowDataDownload()
+				}
+				return share
 			}).WithTimeout(60 * time.Second).WithPolling(time.Millisecond).
 				Should(BeNumerically(">", 0.5))
 			closeCheck()
@@ -759,6 +851,58 @@ var _ = Describe("Engine download flow", Label("integration", "bittorrent"), fun
 		Expect(views[0].Uploaded).To(BeNumerically(">=", int64(4096)))
 		Expect(views[0].Ratio).To(BeNumerically(">", 0))
 	})
+
+	// Hybrid torrents made by a libtorrent 2 client are the common case. An
+	// engine built on anacrolix before v1.65 kept their one file in a folder of
+	// its own name.
+	It("restores a hybrid single-file torrent an earlier release kept in a folder",
+		func() {
+			seedDir := GinkgoT().TempDir()
+			content := make([]byte, 1<<20)
+			for i := range content {
+				content[i] = byte(i % 251)
+			}
+			src := filepath.Join(seedDir, "hybrid.mkv")
+			Expect(os.WriteFile(src, content, 0o644)).To(Succeed())
+			info := metainfo.Info{PieceLength: 256 << 10}
+			layers, err := info.BuildHybridFromFilePath(src)
+			Expect(err).NotTo(HaveOccurred())
+			ib, err := bencode.Marshal(&info)
+			Expect(err).NotTo(HaveOccurred())
+			mi := metainfo.MetaInfo{InfoBytes: ib, PieceLayers: layers}
+			var buf bytes.Buffer
+			Expect(mi.Write(&buf)).To(Succeed())
+			hash := mi.HashInfoBytes().HexString()
+
+			nested := filepath.Join(dlDir, "hybrid.mkv", "hybrid.mkv")
+			Expect(os.MkdirAll(filepath.Dir(nested), 0o755)).To(Succeed())
+			Expect(os.WriteFile(nested, content, 0o644)).To(Succeed())
+			stopEngine()
+			_, err = store.CreateTorrentSession(ctx, db.CreateTorrentSessionParams{
+				InfoHash:      hash,
+				Name:          "hybrid.mkv",
+				SavePath:      filepath.Join(dlDir, "hybrid.mkv"),
+				SourceTorrent: buf.Bytes(),
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			engine, stopEngine = newEngine(ctx, dlDir, store)
+			Eventually(func(g Gomega) {
+				t, terr := engine.GetTorrent(ctx, hash)
+				g.Expect(terr).NotTo(HaveOccurred())
+				g.Expect(t.Status).To(Equal(download.StatusSeeding))
+			}).WithTimeout(30 * time.Second).WithPolling(100 * time.Millisecond).
+				Should(Succeed())
+			Expect(
+				os.ReadFile(filepath.Join(dlDir, "hybrid.mkv")),
+			).To(Equal(content))
+
+			Expect(engine.RemoveTorrent(ctx, hash, true)).To(Succeed())
+			Eventually(func() error {
+				_, serr := os.Lstat(filepath.Join(dlDir, "hybrid.mkv"))
+				return serr
+			}).Should(MatchError(os.ErrNotExist))
+		})
 
 	// Starts 30 download cycles, which makes it the spec most exposed to
 	// anacrolix's lost writer wakeup (see connectToSeeder). The engine runs

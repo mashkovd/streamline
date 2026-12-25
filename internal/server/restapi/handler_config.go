@@ -201,6 +201,7 @@ func (s *Server) UpdateConfigLibrary(
 		"music_tags.mode", updated.MusicTags.Mode,
 		"music_editions.formats", updated.MusicEditions.Formats,
 		"music_editions.countries", updated.MusicEditions.Countries,
+		"music_editions.lyrics", updated.MusicEditions.Lyrics,
 	)
 	if s.music != nil {
 		s.music.TagSettingsChanged(ctx, before.MusicTags, updated.MusicTags)
@@ -578,7 +579,7 @@ func (s *Server) GetOIDCProvider(
 		}, nil
 	}
 	for _, p := range config.Get().Auth.OIDC {
-		if p.Name == req.Name {
+		if p.ProviderID() == req.Name {
 			return GetOIDCProvider200JSONResponse{
 				OIDCProviderJSONResponse: OIDCProviderJSONResponse(
 					oidcProviderView(p),
@@ -690,7 +691,7 @@ func (s *Server) UpdateOIDCProvider(
 		"update",
 	)
 	for _, p := range config.Get().Auth.OIDC {
-		if p.Name == req.Name {
+		if p.ProviderID() == req.Name {
 			return UpdateOIDCProvider200JSONResponse{
 				OIDCProviderJSONResponse: OIDCProviderJSONResponse(
 					oidcProviderView(p),
@@ -806,9 +807,10 @@ func musicMonitoredTypes(in *[]MusicAlbumType) (*[]string, error) {
 // one of its own (XW worldwide, XE Europe).
 var releaseCountryRe = regexp.MustCompile(`^[A-Z]{2}$`)
 
-// musicEditionsPatch checks a music_editions patch: the format families
-// against the enum and the countries against releaseCountryRe once upper-cased
-// (nothing validates a body against the spec), each list dropping repeats.
+// musicEditionsPatch checks a music_editions patch: the format families and
+// the lyrics preference against their enums and the countries against
+// releaseCountryRe once upper-cased (nothing validates a body against the
+// spec), each list dropping repeats.
 func musicEditionsPatch(
 	in *MusicEditionsConfig,
 ) (*config.MusicEditionsPatch, error) {
@@ -848,6 +850,15 @@ func musicEditionsPatch(
 		}
 		p.Countries = &out
 	}
+	if in.Lyrics != nil {
+		if in.Lyrics.Valid() {
+			l := string(*in.Lyrics)
+			p.Lyrics = &l
+		} else {
+			errs = append(errs, fmt.Errorf(
+				"music_editions.lyrics: unknown value %q", *in.Lyrics))
+		}
+	}
 	return p, errors.Join(errs...)
 }
 
@@ -857,7 +868,15 @@ func musicEditionsView(c config.MusicEditionsConfig) MusicEditionsConfig {
 		formats = append(formats, MusicEditionFormat(f))
 	}
 	countries := append([]string{}, c.Countries...)
-	return MusicEditionsConfig{Formats: &formats, Countries: &countries}
+	lyrics := MusicEditionLyrics(c.Lyrics)
+	if lyrics == "" {
+		lyrics = MusicEditionLyricsUncensored
+	}
+	return MusicEditionsConfig{
+		Formats:   &formats,
+		Countries: &countries,
+		Lyrics:    &lyrics,
+	}
 }
 
 // tagKeyRe is a tag property key as the strip and preserve lists take it:
@@ -1006,6 +1025,7 @@ func downloadConfigView(d config.DownloadConfig) DownloadConfigJSONResponse {
 		SelectionGrace: d.SelectionGrace,
 		SpaceCheck:     d.SpaceCheck,
 		SpaceReserveGb: int(d.SpaceReserveGB),
+		StallTimeout:   d.StallTimeout,
 		PathMappings:   mappings,
 	}
 }
@@ -1098,6 +1118,7 @@ func (s *Server) UpdateConfigDownload(
 		SelectionGrace: req.Body.SelectionGrace,
 		SpaceCheck:     req.Body.SpaceCheck,
 		SpaceReserveGB: reserve,
+		StallTimeout:   req.Body.StallTimeout,
 		PathMappings:   mappings,
 	})
 	if configLocked(err) {
@@ -1115,6 +1136,7 @@ func (s *Server) UpdateConfigDownload(
 		"selection_grace", updated.SelectionGrace,
 		"space_check", updated.SpaceCheck,
 		"space_reserve_gb", updated.SpaceReserveGB,
+		"stall_timeout", updated.StallTimeout,
 	)
 	return UpdateConfigDownload200JSONResponse{
 		DownloadConfigJSONResponse: downloadConfigView(updated),
@@ -1246,7 +1268,7 @@ func transcodingConfigView(
 // The raw secret never leaves the process — only a "configured" flag is emitted.
 func oidcProviderView(p config.OIDCConfig) OIDCProviderView {
 	return OIDCProviderView{
-		Name:            p.Name,
+		Name:            p.ProviderID(),
 		Issuer:          p.Issuer,
 		ClientId:        p.ClientID,
 		ClientSecretSet: p.ClientSecret != "" || p.ClientSecretFile != "",

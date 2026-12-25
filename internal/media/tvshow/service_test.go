@@ -3,6 +3,8 @@ package tvshow
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/datahearth/streamline/internal/config"
 	"github.com/datahearth/streamline/internal/db"
 	dbmocks "github.com/datahearth/streamline/internal/db/mocks"
+	"github.com/datahearth/streamline/internal/download"
 	mockdownload "github.com/datahearth/streamline/internal/download/mocks"
 	"github.com/datahearth/streamline/internal/indexer"
 	"github.com/datahearth/streamline/internal/library"
@@ -31,13 +34,14 @@ import (
 var _ = Describe("TVShow service", Label("unit", "series"), func() {
 	show7 := db.ChangeOwner{Type: db.ChangeOwnerTVShow, ID: 7}
 	var (
-		ctx     context.Context
-		storeMk *dbmocks.MockStore_Expecter
-		metaMk  *mockmeta.MockTVProvider_Expecter
-		postMk  *mockposters.MockManager_Expecter
-		dlMk    *mockdownload.MockDownloader_Expecter
-		msMk    *msmocks.MockRefresher_Expecter
-		svc     *Service
+		ctx      context.Context
+		storeMk  *dbmocks.MockStore_Expecter
+		metaMk   *mockmeta.MockTVProvider_Expecter
+		postMk   *mockposters.MockManager_Expecter
+		dlMk     *mockdownload.MockDownloader_Expecter
+		msMk     *msmocks.MockRefresher_Expecter
+		removals *startCounter
+		svc      *Service
 	)
 
 	BeforeEach(func() {
@@ -52,7 +56,8 @@ var _ = Describe("TVShow service", Label("unit", "series"), func() {
 		dlMk = dl.EXPECT()
 		ms := msmocks.NewMockRefresher(GinkgoT())
 		msMk = ms.EXPECT()
-		svc = NewService(store, meta, post, dl, ms)
+		removals = &startCounter{}
+		svc = stopAfterSpec(NewService(store, meta, post, dl, ms, removals))
 		// Cast enrichment runs after every add and metadata update and is
 		// exercised on its own in people_test.go; here it is background noise
 		// with nothing to enrich.
@@ -60,9 +65,6 @@ var _ = Describe("TVShow service", Label("unit", "series"), func() {
 			mock.Anything, mock.Anything, mock.Anything,
 		).Return(nil, nil).Maybe()
 		configtest.Setup(map[string]any{})
-		// A delete that keeps the files has no torrent to remove.
-		dlMk.RemoveTitleTorrents(mock.Anything, []db.TorrentRef(nil)).
-			Return().Maybe()
 	})
 
 	// See the movie suite: the refresh runs on its own goroutine.
@@ -108,10 +110,136 @@ var _ = Describe("TVShow service", Label("unit", "series"), func() {
 			RunAndReturn(func(_ context.Context, _ string, _ uint32, _ string) error { close(done); return nil }).
 			Once()
 
-		show, err := svc.Add(ctx, 123, "")
+		show, err := svc.Add(ctx, 123, "", "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(show.ID).To(Equal(uint32(7)))
 		Eventually(done).Should(BeClosed())
+	})
+
+	Describe("Add with a monitoring preset", func() {
+		// Seeded with the show, in the one transaction that creates it: no
+		// Update follows, so the store mock would refuse a second write.
+		type flags map[string]bool
+		var past, future time.Time
+
+		add := func(preset string, specials bool) (flags, map[uint16]bool) {
+			GinkgoHelper()
+			configtest.Setup(map[string]any{
+				"library": map[string]any{"monitor_specials": specials},
+			})
+			metaMk.GetSeries(mock.Anything, uint32(123)).Return(&metadata.TVDetails{
+				TVDBID: 123, Title: "The Black Sea",
+				Status: "continuing",
+				Type:   metadata.SeriesStandard,
+				// Out of order, as a provider may list them.
+				Seasons: []metadata.SeasonInfo{
+					{Number: 2}, {Number: 0}, {Number: 1}, {Number: 3},
+				},
+				Episodes: []metadata.EpisodeInfo{
+					{SeasonNumber: 0, Number: 1, Title: "Special", AirDate: &past},
+					{SeasonNumber: 1, Number: 2, Title: "Second", AirDate: &past},
+					{SeasonNumber: 1, Number: 1, Title: "Pilot", AirDate: &past},
+					{SeasonNumber: 2, Number: 1, Title: "Next", AirDate: &future},
+					{SeasonNumber: 2, Number: 2},
+				},
+			}, nil).Once()
+			metaMk.GetSeriesCredits(mock.Anything, uint32(123)).
+				Return(nil, nil).Once()
+			var got db.CreateTVShowParams
+			storeMk.CreateTVShow(mock.Anything, mock.Anything).
+				Run(func(_ context.Context, p db.CreateTVShowParams) { got = p }).
+				Return(&ent.TVShow{ID: 7, TvdbID: 123}, nil).Once()
+
+			_, err := svc.Add(ctx, 123, "", preset)
+			Expect(err).NotTo(HaveOccurred())
+
+			episodes, seasons := flags{}, map[uint16]bool{}
+			for _, se := range got.Seasons {
+				seasons[se.Number] = !se.Unmonitored
+				for _, e := range se.Episodes {
+					Expect(e.Monitored).NotTo(BeNil())
+					episodes[fmt.Sprintf("S%dE%d", se.Number, e.Number)] = *e.Monitored
+				}
+			}
+			return episodes, seasons
+		}
+
+		BeforeEach(func() {
+			past = time.Now().Add(-48 * time.Hour)
+			future = time.Now().Add(48 * time.Hour)
+		})
+
+		DescribeTable("seeds the flags the preset asks for",
+			func(
+				preset string,
+				specials bool,
+				wantEpisodes flags,
+				wantSeasons map[uint16]bool,
+			) {
+				episodes, seasons := add(preset, specials)
+				Expect(episodes).To(Equal(wantEpisodes))
+				Expect(seasons).To(Equal(wantSeasons))
+			},
+			Entry("future: unaired and undated only, no special", "future", false,
+				flags{
+					"S0E1": false, "S1E1": false, "S1E2": false,
+					"S2E1": true, "S2E2": true,
+				},
+				map[uint16]bool{0: false, 1: false, 2: true, 3: false}),
+			Entry("pilot: S01E01, wherever the provider lists it", "pilot", false,
+				flags{
+					"S0E1": false, "S1E1": true, "S1E2": false,
+					"S2E1": false, "S2E2": false,
+				},
+				map[uint16]bool{0: false, 1: true, 2: false, 3: false}),
+			Entry("none", "none", true,
+				flags{
+					"S0E1": false, "S1E1": false, "S1E2": false,
+					"S2E1": false, "S2E2": false,
+				},
+				map[uint16]bool{0: false, 1: false, 2: false, 3: false}),
+			Entry("existing: a new show holds no file", "existing", true,
+				flags{
+					"S0E1": false, "S1E1": false, "S1E2": false,
+					"S2E1": false, "S2E2": false,
+				},
+				map[uint16]bool{0: false, 1: false, 2: false, 3: false}),
+			Entry("all: every episode but the specials", "all", false,
+				flags{
+					"S0E1": false, "S1E1": true, "S1E2": true,
+					"S2E1": true, "S2E2": true,
+				},
+				map[uint16]bool{0: false, 1: true, 2: true, 3: false}),
+			Entry("missing with specials monitored", "missing", true,
+				flags{
+					"S0E1": true, "S1E1": true, "S1E2": true,
+					"S2E1": true, "S2E2": true,
+				},
+				map[uint16]bool{0: true, 1: true, 2: true, 3: false}),
+		)
+
+		It("leaves the seeds to their defaults without a preset", func() {
+			metaMk.GetSeries(mock.Anything, uint32(123)).Return(&metadata.TVDetails{
+				TVDBID: 123, Title: "The Black Sea",
+				Status:  "continuing",
+				Type:    metadata.SeriesStandard,
+				Seasons: []metadata.SeasonInfo{{Number: 0}, {Number: 1}},
+				Episodes: []metadata.EpisodeInfo{
+					{SeasonNumber: 1, Number: 1, Title: "Pilot", AirDate: &past},
+				},
+			}, nil).Once()
+			metaMk.GetSeriesCredits(mock.Anything, uint32(123)).
+				Return(nil, nil).Once()
+			storeMk.CreateTVShow(mock.Anything, mock.MatchedBy(
+				func(p db.CreateTVShowParams) bool {
+					return p.Seasons[0].Unmonitored && !p.Seasons[1].Unmonitored &&
+						p.Seasons[1].Episodes[0].Monitored == nil
+				},
+			)).Return(&ent.TVShow{ID: 7, TvdbID: 123}, nil).Once()
+
+			_, err := svc.Add(ctx, 123, "", "")
+			Expect(err).NotTo(HaveOccurred())
+		})
 	})
 
 	It("adds the show anyway when the cast fetch fails", func() {
@@ -129,7 +257,7 @@ var _ = Describe("TVShow service", Label("unit", "series"), func() {
 			Return(&ent.TVShow{ID: 7, TvdbID: 123}, nil).
 			Once()
 
-		show, err := svc.Add(ctx, 123, "")
+		show, err := svc.Add(ctx, 123, "", "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(show.ID).To(Equal(uint32(7)))
 	})
@@ -245,7 +373,7 @@ var _ = Describe("TVShow service", Label("unit", "series"), func() {
 			"series_quality_default_profile": "",
 		})
 
-		_, err := svc.Add(ctx, 123, "")
+		_, err := svc.Add(ctx, 123, "", "")
 		Expect(err).To(MatchError(ErrNoQualityProfile))
 	})
 
@@ -444,62 +572,68 @@ var _ = Describe("TVShow service", Label("unit", "series"), func() {
 	})
 
 	It("Delete removes the show and evicts the cached poster", func() {
-		storeMk.DeleteTVShow(mock.Anything, uint32(7)).Return(nil).Once()
+		storeMk.DeleteTVShow(mock.Anything, uint32(7), mock.MatchedBy(
+			func(stat db.FileStat) bool { return stat == nil },
+		)).
+			Return(nil).Once()
 		postMk.Remove("tvshows", uint32(7)).Return(nil).Once()
 		Expect(svc.Delete(ctx, 7, DeleteOptions{})).To(Succeed())
+		Expect(removals.started).To(BeZero())
 	})
 
-	It("Delete rescans the media servers when it deletes the files", func() {
+	It("Delete starts the removal of its files once the rows are gone", func() {
 		root := config.Get().Library.SeriesPath
+		file := filepath.Join(root, "Show", "Season 01", "S01E01.mkv")
+		Expect(os.MkdirAll(filepath.Dir(file), 0o755)).To(Succeed())
+		Expect(os.WriteFile(file, []byte("abc"), 0o600)).To(Succeed())
 		show := &ent.TVShow{ID: 7}
 		show.Edges.Seasons = []*ent.Season{{Edges: ent.SeasonEdges{
 			Episodes: []*ent.Episode{{Edges: ent.EpisodeEdges{
-				MediaFiles: []*ent.MediaFile{
-					{ID: 1, Path: filepath.Join(root, "gone.mkv")},
-				},
+				MediaFiles: []*ent.MediaFile{{ID: 1, Path: file}},
 			}}},
 		}}}
-		dlMk.TitleTorrents(mock.Anything, db.TitleSeries, uint32(7)).
-			Return(nil).Once()
 		storeMk.FindTVShowByID(mock.Anything, uint32(7)).Return(show, nil).Once()
-		storeMk.DeleteTVShow(mock.Anything, uint32(7)).Return(nil).Once()
+		storeMk.DeleteTVShow(mock.Anything, uint32(7), mock.Anything).
+			RunAndReturn(func(_ context.Context, _ uint32, stat db.FileStat) error {
+				Expect(removals.started).To(BeZero())
+				identity, owed, err := stat(db.RootSeries, file)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(owed).To(BeTrue())
+				Expect(identity.Size).To(Equal(int64(3)))
+				return nil
+			}).Once()
 		postMk.Remove("tvshows", uint32(7)).Return(nil).Once()
-		refreshed := expectRefresh(root)
 
 		Expect(svc.Delete(ctx, 7, DeleteOptions{DeleteFiles: true})).To(Succeed())
-		Eventually(refreshed).Should(BeClosed())
+		Expect(removals.started).To(Equal(1))
 	})
 
-	// The records name no episode once the show is gone, so the torrents are
-	// read first; and the removal waits for the delete, which a request cut
-	// short by a slow client would otherwise never reach.
-	It("Delete lists the torrents before the delete and removes them after", func() {
-		torrents := []db.TorrentRef{
-			{Client: "qb", Hash: "PACK"}, {Client: "qb", Hash: "E3"},
-		}
-		listed := dlMk.TitleTorrents(mock.Anything, db.TitleSeries, uint32(7)).
-			Return(torrents).Once()
+	It("Delete goes through when the caller hangs up as it starts", func() {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
 		storeMk.FindTVShowByID(mock.Anything, uint32(7)).
+			Run(func(context.Context, uint32) { cancel() }).
 			Return(&ent.TVShow{ID: 7}, nil).Once()
-		deleted := storeMk.DeleteTVShow(mock.Anything, uint32(7)).
-			Return(nil).Once().NotBefore(listed)
+		storeMk.DeleteTVShow(
+			mock.MatchedBy(func(c context.Context) bool { return c.Err() == nil }),
+			uint32(7),
+			mock.Anything,
+		).Return(nil).Once()
 		postMk.Remove("tvshows", uint32(7)).Return(nil).Once()
-		dlMk.RemoveTitleTorrents(mock.Anything, torrents).
-			Return().Once().NotBefore(deleted)
 
 		Expect(svc.Delete(ctx, 7, DeleteOptions{DeleteFiles: true})).To(Succeed())
+		Expect(removals.started).To(Equal(1))
 	})
 
-	It("Delete leaves the torrents alone when the delete fails", func() {
-		dlMk.TitleTorrents(mock.Anything, db.TitleSeries, uint32(7)).
-			Return([]db.TorrentRef{{Client: "qb", Hash: "PACK"}}).Once()
+	It("Delete removes nothing when the delete fails", func() {
 		storeMk.FindTVShowByID(mock.Anything, uint32(7)).
 			Return(&ent.TVShow{ID: 7}, nil).Once()
-		storeMk.DeleteTVShow(mock.Anything, uint32(7)).
+		storeMk.DeleteTVShow(mock.Anything, uint32(7), mock.Anything).
 			Return(errors.New("locked")).Once()
 
 		Expect(svc.Delete(ctx, 7, DeleteOptions{DeleteFiles: true})).
 			To(MatchError(ContainSubstring("locked")))
+		Expect(removals.started).To(BeZero())
 	})
 
 	It("RefreshOne re-pulls metadata and stamps refreshed_at", func() {
@@ -905,7 +1039,7 @@ var _ = Describe("TVShow service", Label("unit", "series"), func() {
 			storeMk.FindTVShowByID(mock.Anything, uint32(3)).Return(show, nil).Once()
 			// Anchored on the first wanted episode; the wanted set carries only
 			// the wanted+aired one (11 is available, 12 hasn't aired).
-			dlMk.GrabEpisode(mock.Anything,
+			dlMk.GrabEpisode(scopedCtx(downloadrecord.ScopeSeason),
 				mock.AnythingOfType("indexer.SearchResult"), uint32(10),
 				[]uint32{10}).
 				Return(&ent.DownloadRecord{ID: 1}, nil).Once()
@@ -1127,7 +1261,7 @@ var _ = Describe("TVShow service", Label("unit", "series"), func() {
 					Return(show, nil).
 					Once()
 				// Both episodes are wanted+aired, across both seasons.
-				dlMk.GrabEpisode(mock.Anything,
+				dlMk.GrabEpisode(scopedCtx(downloadrecord.ScopeSeries),
 					mock.AnythingOfType("indexer.SearchResult"), uint32(10),
 					[]uint32{10, 20}).
 					Return(&ent.DownloadRecord{ID: 1}, nil).Once()
@@ -1144,6 +1278,96 @@ var _ = Describe("TVShow service", Label("unit", "series"), func() {
 				Expect(err).NotTo(HaveOccurred())
 			},
 		)
+
+		It(
+			"files the pack under a numbered season when a special is wanted too",
+			func() {
+				past := time.Now().Add(-24 * time.Hour)
+				wanted := func(id uint32) *ent.Episode {
+					return &ent.Episode{
+						ID:      id,
+						Number:  1,
+						Status:  episode.StatusWanted,
+						AirDate: past,
+					}
+				}
+				season := func(number uint16, id uint32) *ent.Season {
+					return &ent.Season{Number: number, Edges: ent.SeasonEdges{
+						Episodes: []*ent.Episode{wanted(id)},
+					}}
+				}
+				// The seasons arrive in number order, the specials first.
+				show := &ent.TVShow{ID: 3, Edges: ent.TVShowEdges{
+					Seasons: []*ent.Season{
+						season(0, 5),
+						season(1, 10),
+						season(2, 20),
+					},
+				}}
+				storeMk.FindTVShowByID(mock.Anything, uint32(3)).
+					Return(show, nil).
+					Once()
+				dlMk.GrabEpisode(scopedCtx(downloadrecord.ScopeSeries),
+					mock.AnythingOfType("indexer.SearchResult"), uint32(10),
+					[]uint32{10, 20, 5}).
+					Return(&ent.DownloadRecord{ID: 1}, nil).Once()
+				for _, id := range []uint32{5, 10, 20} {
+					storeMk.SetEpisodeStatus(mock.Anything, id, episode.StatusDownloading).
+						Return(nil).
+						Once()
+				}
+
+				err := svc.GrabSeriesRelease(
+					ctx,
+					3,
+					indexer.SearchResult{
+						Title:    "BB INTEGRALE",
+						Download: "magnet:y",
+					},
+					false,
+				)
+				Expect(err).NotTo(HaveOccurred())
+			},
+		)
+
+		It("files the pack under a special when nothing else is wanted", func() {
+			past := time.Now().Add(-24 * time.Hour)
+			show := &ent.TVShow{ID: 3, Edges: ent.TVShowEdges{
+				Seasons: []*ent.Season{
+					{Number: 0, Edges: ent.SeasonEdges{Episodes: []*ent.Episode{
+						{
+							ID:      5,
+							Number:  1,
+							Status:  episode.StatusWanted,
+							AirDate: past,
+						},
+					}}},
+					{Number: 1, Edges: ent.SeasonEdges{Episodes: []*ent.Episode{
+						{
+							ID:      10,
+							Number:  1,
+							Status:  episode.StatusAvailable,
+							AirDate: past,
+						},
+					}}},
+				},
+			}}
+			storeMk.FindTVShowByID(mock.Anything, uint32(3)).
+				Return(show, nil).
+				Once()
+			dlMk.GrabEpisode(scopedCtx(downloadrecord.ScopeSeries),
+				mock.AnythingOfType("indexer.SearchResult"), uint32(5),
+				[]uint32{5}).
+				Return(&ent.DownloadRecord{ID: 1}, nil).Once()
+			storeMk.SetEpisodeStatus(mock.Anything, uint32(5), episode.StatusDownloading).
+				Return(nil).
+				Once()
+
+			err := svc.GrabSeriesRelease(ctx, 3,
+				indexer.SearchResult{Title: "BB INTEGRALE", Download: "magnet:y"},
+				false)
+			Expect(err).NotTo(HaveOccurred())
+		})
 	})
 
 	Describe("Reidentify", func() {
@@ -1336,4 +1560,11 @@ func withWantedEpisodes(n int) *ent.TVShow {
 	}
 	season := &ent.Season{ID: 1, Number: 1, Edges: ent.SeasonEdges{Episodes: eps}}
 	return &ent.TVShow{ID: 1, Edges: ent.TVShowEdges{Seasons: []*ent.Season{season}}}
+}
+
+// scopedCtx matches a context marked with the scope a TV grab is for.
+func scopedCtx(scope downloadrecord.Scope) any {
+	return mock.MatchedBy(func(ctx context.Context) bool {
+		return download.ScopeOf(ctx) == scope
+	})
 }

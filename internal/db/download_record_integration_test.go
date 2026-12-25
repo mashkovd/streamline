@@ -18,6 +18,7 @@ import (
 	"github.com/datahearth/streamline/ent/schema"
 	"github.com/datahearth/streamline/ent/track"
 	"github.com/datahearth/streamline/ent/transcodejob"
+	"github.com/datahearth/streamline/internal/buildinfo"
 	"github.com/datahearth/streamline/internal/ffmpeg"
 	"github.com/datahearth/streamline/internal/library"
 )
@@ -60,6 +61,50 @@ var _ = Describe("Download record store", Label("integration", "db"), func() {
 	}
 
 	Describe("CreateDownloadRecord media edges", func() {
+		It("stores the scope a TV record is created and identified with", func() {
+			show, err := store.CreateTVShow(ctx, CreateTVShowParams{
+				Title: "Mob Land", Year: 2025, TvdbID: 42,
+				SeriesStatus: "continuing", Type: "standard",
+				Seasons: []SeasonSeed{{
+					Number:   2,
+					Episodes: []EpisodeSeed{{Number: 9, Title: "Nine"}},
+				}},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			ep := show.Edges.Seasons[0].Edges.Episodes[0].ID
+
+			grabbed, err := store.CreateDownloadRecord(
+				ctx,
+				CreateDownloadRecordParams{
+					Title: "Mob.Land.INTEGRALE", TorrentHash: "s1",
+					Status:    downloadrecord.StatusDownloading,
+					EpisodeID: ep, Scope: downloadrecord.ScopeSeries,
+					DownloadClientName: clientName,
+				},
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(client.DownloadRecord.GetX(ctx, grabbed.ID).Scope).
+				To(Equal(downloadrecord.ScopeSeries))
+
+			proposal, err := store.CreateDownloadRecord(
+				ctx,
+				CreateDownloadRecordParams{
+					Title: "Mob.Land.S02", TorrentHash: "s2",
+					Status:             downloadrecord.StatusPending,
+					DownloadClientName: clientName,
+				},
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(client.DownloadRecord.GetX(ctx, proposal.ID).Scope).To(BeEmpty())
+
+			Expect(store.IdentifyDownloadRecord(
+				ctx, proposal.ID, 0, ep, []uint32{ep},
+				downloadrecord.ScopeSeason, "identified",
+			)).To(Succeed())
+			Expect(client.DownloadRecord.GetX(ctx, proposal.ID).Scope).
+				To(Equal(downloadrecord.ScopeSeason))
+		})
+
 		It("links the album edge and no movie or anchor episode", func() {
 			a, err := store.CreateArtist(ctx, CreateArtistParams{
 				MBID: "a-1",
@@ -159,7 +204,13 @@ var _ = Describe("Download record store", Label("integration", "db"), func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			Expect(
-				store.FailHeldDownloadRecord(ctx, rec.ID, "no", false),
+				store.FailHeldDownloadRecord(
+					ctx,
+					rec.ID,
+					downloadrecord.RejectedReasonHeld,
+					"no",
+					false,
+				),
 			).To(Succeed())
 
 			bl, err := store.RejectedReleases(ctx)
@@ -211,7 +262,13 @@ var _ = Describe("Download record store", Label("integration", "db"), func() {
 			It("returns the album to wanted when a held upload is rejected", func() {
 				rec := seed(downloadrecord.StatusHeld)
 				Expect(
-					store.FailHeldDownloadRecord(ctx, rec.ID, "no", false),
+					store.FailHeldDownloadRecord(
+						ctx,
+						rec.ID,
+						downloadrecord.RejectedReasonHeld,
+						"no",
+						false,
+					),
 				).To(Succeed())
 				Expect(
 					client.Album.GetX(ctx, albumID).Status,
@@ -829,6 +886,38 @@ var _ = Describe("Download record store", Label("integration", "db"), func() {
 		})
 	})
 
+	// The importer and the proposal preview match a file by its title only
+	// for a record taken for one episode, which they read off this edge.
+	It("loads the linked episodes of an importing and a pending record", func() {
+		show, err := store.CreateTVShow(ctx, CreateTVShowParams{
+			Title: "Linked", Year: 2024, TvdbID: 9051,
+			Seasons: []SeasonSeed{{Number: 0, Episodes: []EpisodeSeed{
+				{Number: 1, Title: "One"}, {Number: 2, Title: "Two"},
+			}}},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		eps := show.Edges.Seasons[0].Edges.Episodes
+		find := map[downloadrecord.Status]func(
+			context.Context, uint32,
+		) (*ent.DownloadRecord, error){
+			downloadrecord.StatusImporting: store.FindImportingDownloadRecordByID,
+			downloadrecord.StatusPending:   store.FindPendingDownloadRecordByID,
+		}
+		for status, byID := range find {
+			rec, err := store.CreateDownloadRecord(ctx, CreateDownloadRecordParams{
+				Title: "specials", Size: 1, TorrentHash: "linked-" + string(status),
+				Status:             status,
+				EpisodeID:          eps[0].ID,
+				EpisodeIDs:         []uint32{eps[0].ID, eps[1].ID},
+				DownloadClientName: clientName,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			got, err := byID(ctx, rec.ID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(RecordEpisodeIDs(got)).To(ConsistOf(eps[0].ID, eps[1].ID))
+		}
+	})
+
 	Describe("FindImportingDownloadRecordByID", func() {
 		It("returns the matching importing row with edges preloaded", func() {
 			rec := createRec("abc", downloadrecord.StatusImporting)
@@ -842,6 +931,23 @@ var _ = Describe("Download record store", Label("integration", "db"), func() {
 			rec := createRec("abc", downloadrecord.StatusDownloading)
 			_, err := store.FindImportingDownloadRecordByID(ctx, rec.ID)
 			Expect(ent.IsNotFound(err)).To(BeTrue())
+		})
+	})
+
+	Describe("SetDownloadRecordIdle", func() {
+		It("saves a download in flight and nothing else", func() {
+			live := client.DownloadRecord.Create().SetTitle("live").SaveX(ctx)
+			done := client.DownloadRecord.Create().SetTitle("done").
+				SetStatus(downloadrecord.StatusImporting).SaveX(ctx)
+			for _, id := range []uint32{live.ID, done.ID} {
+				Expect(store.SetDownloadRecordIdle(ctx, id, 1<<40, 3600)).
+					To(Succeed())
+			}
+			live = client.DownloadRecord.GetX(ctx, live.ID)
+			Expect(live.ProgressBytes).To(BeEquivalentTo(1 << 40))
+			Expect(live.IdleSeconds).To(BeEquivalentTo(3600))
+			Expect(client.DownloadRecord.GetX(ctx, done.ID).IdleSeconds).
+				To(BeZero())
 		})
 	})
 
@@ -993,6 +1099,49 @@ var _ = Describe("Download record store", Label("integration", "db"), func() {
 			n, err := client.TranscodeJob.Query().Count(ctx)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(n).To(Equal(0))
+		})
+		It(
+			"deletes the replaced rows and their transcode jobs in the same tx",
+			func() {
+				rec := createRec("replace", downloadrecord.StatusImporting)
+				old := client.MediaFile.Create().
+					SetMovieID(movieID).SetPath("/lib/dune-720p.mkv").SetSize(1).
+					SaveX(ctx)
+				client.TranscodeJob.Create().SetMediaFile(old).SaveX(ctx)
+
+				Expect(store.RecordImportSuccess(ctx, RecordImportSuccessParams{
+					RecordID: rec.ID, MovieID: movieID,
+					File: MediaFileRow{Path: "/lib/dune-2160p.mkv", Size: 2},
+					// The second id is a row the drift check already removed.
+					ReplacedFileIDs: []uint32{old.ID, old.ID + 1000},
+				})).To(Succeed())
+
+				files := client.MediaFile.Query().AllX(ctx)
+				Expect(files).To(HaveLen(1))
+				Expect(files[0].Path).To(Equal("/lib/dune-2160p.mkv"))
+				Expect(client.TranscodeJob.Query().CountX(ctx)).To(BeZero())
+				m, _ := client.Movie.Get(ctx, movieID)
+				Expect(m.Status).To(Equal(entmovie.StatusAvailable))
+			},
+		)
+
+		It("keeps the replaced rows when the write fails", func() {
+			rec := createRec("replace-fail", downloadrecord.StatusImporting)
+			old := client.MediaFile.Create().
+				SetMovieID(movieID).SetPath("/lib/dune-720p.mkv").SetSize(1).
+				SaveX(ctx)
+
+			Expect(store.RecordImportSuccess(ctx, RecordImportSuccessParams{
+				RecordID: rec.ID, MovieID: movieID,
+				File:            MediaFileRow{Path: "", Size: 2},
+				ReplacedFileIDs: []uint32{old.ID},
+			})).NotTo(Succeed())
+
+			files := client.MediaFile.Query().AllX(ctx)
+			Expect(files).To(HaveLen(1))
+			Expect(files[0].ID).To(Equal(old.ID))
+			got, _ := client.DownloadRecord.Get(ctx, rec.ID)
+			Expect(got.Status).To(Equal(downloadrecord.StatusImporting))
 		})
 	})
 
@@ -1612,6 +1761,116 @@ var _ = Describe("Download record store", Label("integration", "db"), func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(n).To(Equal(0))
 		})
+		It(
+			"deletes the replaced rows in the same tx, or none when it fails",
+			func() {
+				episodeID := createEpisode(9105)
+				rec, err := store.CreateDownloadRecord(
+					ctx,
+					CreateDownloadRecordParams{
+						Title: "t", Size: 1, TorrentHash: "tv5",
+						Status:             downloadrecord.StatusImporting,
+						EpisodeID:          episodeID,
+						DownloadClientName: clientName,
+					},
+				)
+				Expect(err).NotTo(HaveOccurred())
+				old := client.MediaFile.Create().
+					SetEpisodeID(episodeID).SetPath("/lib/bear-720p.mkv").SetSize(1).
+					SaveX(ctx)
+
+				By("a failed write keeping the old row")
+				Expect(store.RecordEpisodeImportSuccess(
+					ctx,
+					RecordEpisodeImportSuccessParams{
+						RecordID: rec.ID, EpisodeID: episodeID,
+						File:            MediaFileRow{Path: "", Size: 2},
+						ReplacedFileIDs: []uint32{old.ID},
+					},
+				)).NotTo(Succeed())
+				Expect(client.MediaFile.Query().OnlyIDX(ctx)).To(Equal(old.ID))
+
+				By("a successful one swapping it, an id already gone included")
+				Expect(store.RecordEpisodeImportSuccess(
+					ctx,
+					RecordEpisodeImportSuccessParams{
+						RecordID:  rec.ID,
+						EpisodeID: episodeID,
+						File: MediaFileRow{
+							Path: "/lib/bear-1080p.mkv",
+							Size: 2,
+						},
+						ReplacedFileIDs: []uint32{old.ID, old.ID + 1000},
+					},
+				)).To(Succeed())
+				files := client.MediaFile.Query().AllX(ctx)
+				Expect(files).To(HaveLen(1))
+				Expect(files[0].Path).To(Equal("/lib/bear-1080p.mkv"))
+				ep := client.Episode.GetX(ctx, episodeID)
+				Expect(ep.Status).To(Equal(episode.StatusAvailable))
+			},
+		)
+
+		It(
+			"leaves a season pack's record importing until the pack is completed",
+			func() {
+				show, err := store.CreateTVShow(ctx, CreateTVShowParams{
+					Title: "The Black Sea", Year: 2024, TvdbID: 9120,
+					Seasons: []SeasonSeed{{Number: 1, Episodes: []EpisodeSeed{
+						{Number: 1, Title: "One"},
+						{Number: 2, Title: "Two"},
+						{Number: 3, Title: "Three"},
+					}}},
+				})
+				Expect(err).NotTo(HaveOccurred())
+				ids := map[uint16]uint32{}
+				for _, e := range show.Edges.Seasons[0].Edges.Episodes {
+					ids[e.Number] = e.ID
+				}
+				rec, err := store.CreateDownloadRecord(
+					ctx,
+					CreateDownloadRecordParams{
+						Title: "pack", Size: 1, TorrentHash: "pack",
+						Status:             downloadrecord.StatusImporting,
+						EpisodeID:          ids[1],
+						EpisodeIDs:         []uint32{ids[2], ids[3]},
+						DownloadClientName: clientName,
+					},
+				)
+				Expect(err).NotTo(HaveOccurred())
+				client.Episode.Update().SetStatus(episode.StatusImporting).ExecX(ctx)
+
+				for n, path := range map[uint16]string{
+					1: "/lib/s01e01.mkv", 2: "/lib/s01e02.mkv",
+				} {
+					Expect(store.RecordEpisodeImportSuccess(
+						ctx,
+						RecordEpisodeImportSuccessParams{
+							RecordID: rec.ID, EpisodeID: ids[n],
+							File:       MediaFileRow{Path: path, Size: 2},
+							KeepRecord: true,
+						},
+					)).To(Succeed())
+				}
+				got := client.DownloadRecord.GetX(ctx, rec.ID)
+				Expect(got.Status).To(Equal(downloadrecord.StatusImporting))
+				Expect(got.ImportedAt).To(BeNil())
+				Expect(client.Episode.GetX(ctx, ids[2]).Status).
+					To(Equal(episode.StatusAvailable))
+				Expect(client.Episode.GetX(ctx, ids[3]).Status).
+					To(Equal(episode.StatusImporting))
+
+				Expect(store.CompleteSeasonPackRecord(ctx, rec.ID)).To(Succeed())
+				got = client.DownloadRecord.GetX(ctx, rec.ID)
+				Expect(got.Status).To(Equal(downloadrecord.StatusCompleted))
+				Expect(got.ImportedAt).NotTo(BeNil())
+				Expect(client.Episode.GetX(ctx, ids[1]).Status).
+					To(Equal(episode.StatusAvailable))
+				// The pack had no file for the third episode.
+				Expect(client.Episode.GetX(ctx, ids[3]).Status).
+					To(Equal(episode.StatusWanted))
+			},
+		)
 	})
 
 	Describe("DeleteCompletedDownloadRecordsBefore", func() {
@@ -2523,12 +2782,320 @@ var _ = Describe("Download record store", Label("integration", "db"), func() {
 			Expect(got.Status).To(Equal(downloadrecord.StatusImporting))
 			Expect(got.VerificationBypassed).To(BeTrue())
 			Expect(got.HoldReasons).To(BeEmpty())
+
+			By("refusing a record that is no longer held")
+			Expect(client.DownloadRecord.UpdateOneID(rec.ID).
+				SetStatus(downloadrecord.StatusCompleted).Exec(ctx)).To(Succeed())
+			err = store.ReleaseHeldDownloadRecord(ctx, rec.ID, nil, nil)
+			Expect(ent.IsNotFound(err)).To(BeTrue())
+			Expect(client.DownloadRecord.GetX(ctx, rec.ID).Status).
+				To(Equal(downloadrecord.StatusCompleted))
 		})
+
+		It("rejects nothing once the record moved on since it was read", func() {
+			rec := createRec("h4x", downloadrecord.StatusImporting)
+			Expect(store.HoldDownloadRecord(ctx, rec.ID, reasons)).To(Succeed())
+			read, err := store.FindHeldDownloadRecordByID(ctx, rec.ID)
+			Expect(err).NotTo(HaveOccurred())
+			By("the boot pass sending it back to the importer meanwhile")
+			moved, err := store.ReverifyHeldDownloadRecord(ctx, rec.ID, "", reasons)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(moved).To(BeTrue())
+
+			err = store.rejectRecord(
+				ctx,
+				read,
+				downloadrecord.RejectedReasonHeld,
+				"rejected by user",
+				false,
+			)
+			Expect(ent.IsNotFound(err)).To(BeTrue())
+			got := client.DownloadRecord.GetX(ctx, rec.ID)
+			Expect(got.Status).To(Equal(downloadrecord.StatusImporting))
+			Expect(got.Rejected).To(BeFalse())
+
+			By("and FailHeldDownloadRecord says so as not found")
+			err = store.FailHeldDownloadRecord(
+				ctx,
+				rec.ID,
+				downloadrecord.RejectedReasonHeld, "rejected by user",
+				false,
+			)
+			Expect(ent.IsNotFound(err)).To(BeTrue())
+		})
+
+		It("re-verifies only the hold it read", func() {
+			version, commit := buildinfo.Version, buildinfo.Commit
+			DeferCleanup(func() {
+				buildinfo.Version, buildinfo.Commit = version, commit
+			})
+			buildinfo.Version, buildinfo.Commit = "1.1.0", "aaaaaaa"
+			rec := createRec("h4b", downloadrecord.StatusImporting)
+			Expect(store.HoldDownloadRecord(ctx, rec.ID, reasons)).To(Succeed())
+
+			By("a hold the current build made since the boot pass read it")
+			buildinfo.Version, buildinfo.Commit = "1.2.0", "bbbbbbb"
+			Expect(client.DownloadRecord.UpdateOneID(rec.ID).
+				SetHeldBuild(buildinfo.ID()).Exec(ctx)).To(Succeed())
+			moved, err := store.ReverifyHeldDownloadRecord(
+				ctx,
+				rec.ID,
+				"1.1.0+aaaaaaa",
+				reasons,
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(moved).To(BeFalse())
+			Expect(client.DownloadRecord.GetX(ctx, rec.ID).Status).
+				To(Equal(downloadrecord.StatusHeld))
+
+			moved, err = store.ReverifyHeldDownloadRecord(
+				ctx,
+				rec.ID,
+				"1.2.0+bbbbbbb",
+				reasons,
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(moved).To(BeTrue())
+
+			By("matching an unstamped hold by an empty build")
+			old := createRec("h4c", downloadrecord.StatusImporting)
+			Expect(client.DownloadRecord.UpdateOneID(old.ID).
+				SetStatus(downloadrecord.StatusHeld).SetHoldReasons(reasons).
+				Exec(ctx)).To(Succeed())
+			moved, err = store.ReverifyHeldDownloadRecord(ctx, old.ID, "", reasons)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(moved).To(BeTrue())
+		})
+
+		It("releases a held record for a verified re-import", func() {
+			rec := createRec("h4r", downloadrecord.StatusImporting)
+			Expect(store.HoldDownloadRecord(ctx, rec.ID, reasons)).To(Succeed())
+			By("turning off a bypass the hold kept: a book holds bypassed too")
+			Expect(client.DownloadRecord.UpdateOneID(rec.ID).
+				SetVerificationBypassed(true).Exec(ctx)).To(Succeed())
+
+			moved, err := store.ReverifyHeldDownloadRecord(ctx, rec.ID, "", reasons)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(moved).To(BeTrue())
+
+			got, err := client.DownloadRecord.Get(ctx, rec.ID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.Status).To(Equal(downloadrecord.StatusImporting))
+			Expect(got.VerificationBypassed).To(BeFalse())
+			Expect(got.HoldReasons).To(BeEmpty())
+			Expect(got.ReverifiedReasons).To(Equal(reasons))
+
+			By("leaving a record that is no longer held alone")
+			moved, err = store.ReverifyHeldDownloadRecord(ctx, rec.ID, "", reasons)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(moved).To(BeFalse())
+		})
+
+		It("keeps a re-verified record's reasons until its re-run ends", func() {
+			reverified := func(hash string) *ent.DownloadRecord {
+				GinkgoHelper()
+				rec := createRec(hash, downloadrecord.StatusImporting)
+				Expect(store.HoldDownloadRecord(ctx, rec.ID, reasons)).To(Succeed())
+				moved, err := store.ReverifyHeldDownloadRecord(
+					ctx,
+					rec.ID,
+					"",
+					reasons,
+				)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(moved).To(BeTrue())
+				return rec
+			}
+			kept := func(id uint32) []schema.HoldReason {
+				GinkgoHelper()
+				return client.DownloadRecord.GetX(ctx, id).ReverifiedReasons
+			}
+
+			By("through a failure the importer retries")
+			retried := reverified("rv1")
+			Expect(store.RecordImportFailure(ctx, RecordImportFailureParams{
+				RecordID: retried.ID, MovieID: movieID, Attempts: 1,
+			})).To(Succeed())
+			Expect(kept(retried.ID)).To(Equal(reasons))
+
+			By("not past a hold, a terminal failure or an import")
+			Expect(store.HoldDownloadRecord(ctx, retried.ID, reasons)).To(Succeed())
+			Expect(kept(retried.ID)).To(BeEmpty())
+
+			failed := reverified("rv2")
+			Expect(store.RecordImportFailure(ctx, RecordImportFailureParams{
+				RecordID: failed.ID, MovieID: movieID, Terminal: true,
+				Reason: "no media", Attempts: 1,
+			})).To(Succeed())
+			Expect(kept(failed.ID)).To(BeEmpty())
+
+			imported := reverified("rv3")
+			Expect(store.RecordImportSuccess(ctx, RecordImportSuccessParams{
+				RecordID: imported.ID,
+				MovieID:  movieID,
+				File: MediaFileRow{
+					Path:    "/movies/rv3.mkv",
+					Size:    1,
+					Quality: "1080p",
+				},
+			})).To(Succeed())
+			Expect(kept(imported.ID)).To(BeEmpty())
+		})
+
+		It("tells whether a record's title holds a present file", func() {
+			rec := createRec("tf1", downloadrecord.StatusHeld)
+			has, err := store.RecordTargetHasFile(ctx, rec.ID, "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(has).To(BeFalse())
+
+			mf := client.MediaFile.Create().
+				SetPath("/movies/tf.mkv").SetSize(1).SetQuality("1080p").
+				SetSource(mediafile.SourceAuto).SetMovieID(movieID).SaveX(ctx)
+			has, err = store.RecordTargetHasFile(ctx, rec.ID, "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(has).To(BeTrue())
+
+			By("not counting a file missing from disk")
+			Expect(client.MediaFile.UpdateOneID(mf.ID).
+				SetMissingSince(time.Now()).Exec(ctx)).To(Succeed())
+			has, err = store.RecordTargetHasFile(ctx, rec.ID, "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(has).To(BeFalse())
+		})
+
+		It("reads a book record's own slot only", func() {
+			b, err := store.CreateBook(ctx, BookSeed{
+				HardcoverID: 2, Title: "Warbreaker", Kind: "novel",
+				PreferredLanguage: "en",
+			})
+			Expect(err).NotTo(HaveOccurred())
+			rec, err := store.CreateDownloadRecord(ctx, CreateDownloadRecordParams{
+				Title: "t", Size: 1, TorrentHash: "tfb",
+				Status: downloadrecord.StatusHeld, BookID: b.ID,
+				BookKind:           downloadrecord.BookKindAudiobook,
+				DownloadClientName: clientName,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			client.MediaFile.Create().
+				SetPath("/books/w.epub").SetSize(1).SetQuality("epub").
+				SetSource(mediafile.SourceAuto).SetBookID(b.ID).
+				SetBookKind(mediafile.BookKindEbook).SaveX(ctx)
+
+			has, err := store.RecordTargetHasFile(
+				ctx,
+				rec.ID,
+				downloadrecord.BookKindAudiobook,
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(has).To(BeFalse(), "an ebook is not the audiobook it replaces")
+			has, err = store.RecordTargetHasFile(
+				ctx,
+				rec.ID,
+				downloadrecord.BookKindEbook,
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(has).To(BeTrue())
+			has, err = store.RecordTargetHasFile(ctx, rec.ID, "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(has).To(BeTrue())
+		})
+
+		It("stamps a hold with the build and lists the other builds' holds", func() {
+			version, commit := buildinfo.Version, buildinfo.Commit
+			DeferCleanup(func() {
+				buildinfo.Version, buildinfo.Commit = version, commit
+			})
+
+			buildinfo.Version, buildinfo.Commit = "1.1.0", "aaa"
+			old := createRec("hb1", downloadrecord.StatusImporting)
+			Expect(store.HoldDownloadRecord(ctx, old.ID, reasons)).To(Succeed())
+
+			buildinfo.Version, buildinfo.Commit = "1.2.0", "bbb"
+			current := createRec("hb2", downloadrecord.StatusImporting)
+			Expect(store.HoldDownloadRecord(ctx, current.ID, reasons)).To(Succeed())
+
+			By("reading a hold from before the stamp as another build's")
+			unstamped := createRec("hb3", downloadrecord.StatusImporting)
+			Expect(client.DownloadRecord.UpdateOneID(unstamped.ID).
+				SetStatus(downloadrecord.StatusHeld).
+				SetHoldReasons(reasons).
+				Exec(ctx)).To(Succeed())
+
+			got, err := client.DownloadRecord.Get(ctx, current.ID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.HeldBuild).To(Equal("1.2.0+bbb"))
+
+			recs, err := store.ListHeldRecordsFromOtherBuilds(ctx, "1.2.0+bbb")
+			Expect(err).NotTo(HaveOccurred())
+			ids := make([]uint32, 0, len(recs))
+			for _, r := range recs {
+				ids = append(ids, r.ID)
+				if r.ID == old.ID {
+					Expect(r.Edges.Movie).NotTo(BeNil(), "the movie rides along")
+					Expect(r.Edges.Movie.ID).To(Equal(movieID))
+				}
+			}
+			Expect(ids).To(ContainElements(old.ID, unstamped.ID))
+			Expect(ids).NotTo(ContainElement(current.ID))
+		})
+
+		It("parks a movie with no file at failed on a terminal failure", func() {
+			rec := createRec("mf1", downloadrecord.StatusImporting)
+			Expect(store.RecordImportFailure(ctx, RecordImportFailureParams{
+				RecordID: rec.ID, MovieID: movieID, Terminal: true,
+				Reason: "no media", Attempts: 1,
+			})).To(Succeed())
+
+			m := client.Movie.GetX(ctx, movieID)
+			Expect(m.Status).To(Equal(entmovie.StatusFailed))
+			Expect(m.FailureReason).To(Equal("no media"))
+		})
+
+		It(
+			"keeps a movie that holds a file available on a terminal failure",
+			func() {
+				client.MediaFile.Create().
+					SetPath("/movies/kept.mkv").SetSize(1).SetQuality("1080p").
+					SetSource(mediafile.SourceAuto).SetMovieID(movieID).SaveX(ctx)
+				Expect(client.Movie.UpdateOneID(movieID).
+					SetStatus(entmovie.StatusImporting).Exec(ctx)).To(Succeed())
+				rec := createRec("mf2", downloadrecord.StatusImporting)
+
+				Expect(store.RecordImportFailure(ctx, RecordImportFailureParams{
+					RecordID: rec.ID, MovieID: movieID, Terminal: true,
+					Reason: "movie already has a media file", Attempts: 1,
+				})).To(Succeed())
+
+				m := client.Movie.GetX(ctx, movieID)
+				Expect(m.Status).To(Equal(entmovie.StatusAvailable))
+				Expect(client.DownloadRecord.GetX(ctx, rec.ID).Status).
+					To(Equal(downloadrecord.StatusFailed))
+
+				By("leaving a movie another record is downloading as it is")
+				Expect(client.Movie.UpdateOneID(movieID).
+					SetStatus(entmovie.StatusDownloading).Exec(ctx)).To(Succeed())
+				other := createRec("mf3", downloadrecord.StatusImporting)
+				Expect(store.RecordImportFailure(ctx, RecordImportFailureParams{
+					RecordID: other.ID, MovieID: movieID, Terminal: true,
+					Reason: "movie already has a media file", Attempts: 1,
+				})).To(Succeed())
+				Expect(client.Movie.GetX(ctx, movieID).Status).
+					To(Equal(entmovie.StatusDownloading))
+			},
+		)
 
 		It("fails a rejected movie record back to wanted when requeued", func() {
 			rec := createRec("h5", downloadrecord.StatusImporting)
 			Expect(store.HoldDownloadRecord(ctx, rec.ID, reasons)).To(Succeed())
-			Expect(store.FailHeldDownloadRecord(ctx, rec.ID, "re-grab", true)).
+			Expect(
+				store.FailHeldDownloadRecord(
+					ctx,
+					rec.ID,
+					downloadrecord.RejectedReasonHeld,
+					"re-grab",
+					true,
+				),
+			).
 				To(Succeed())
 
 			got, err := client.DownloadRecord.Get(ctx, rec.ID)
@@ -2543,7 +3110,15 @@ var _ = Describe("Download record store", Label("integration", "db"), func() {
 		It("leaves a rejected movie failed when not requeued", func() {
 			rec := createRec("h6", downloadrecord.StatusImporting)
 			Expect(store.HoldDownloadRecord(ctx, rec.ID, reasons)).To(Succeed())
-			Expect(store.FailHeldDownloadRecord(ctx, rec.ID, "rejected", false)).
+			Expect(
+				store.FailHeldDownloadRecord(
+					ctx,
+					rec.ID,
+					downloadrecord.RejectedReasonHeld,
+					"rejected",
+					false,
+				),
+			).
 				To(Succeed())
 
 			m, err := client.Movie.Get(ctx, movieID)
@@ -2552,12 +3127,113 @@ var _ = Describe("Download record store", Label("integration", "db"), func() {
 			Expect(m.FailureReason).To(Equal("rejected"))
 		})
 
+		It("leaves a movie that holds its file available", func() {
+			for i, requeue := range []bool{true, false} {
+				Expect(client.Movie.UpdateOneID(movieID).
+					SetStatus(entmovie.StatusDownloading).
+					SetFailureReason("").Exec(ctx)).To(Succeed())
+				if i == 0 {
+					client.MediaFile.Create().
+						SetPath("/movies/upgraded.mkv").SetSize(1).
+						SetQuality("1080p").SetSource(mediafile.SourceAuto).
+						SetMovieID(movieID).SaveX(ctx)
+				}
+				rec := createRec(
+					fmt.Sprintf("up%d", i), downloadrecord.StatusImporting,
+				)
+				Expect(store.HoldDownloadRecord(ctx, rec.ID, reasons)).To(Succeed())
+				Expect(
+					store.FailHeldDownloadRecord(
+						ctx,
+						rec.ID,
+						downloadrecord.RejectedReasonHeld,
+						"rejected",
+						requeue,
+					),
+				).To(Succeed())
+
+				m := client.Movie.GetX(ctx, movieID)
+				Expect(m.Status).To(Equal(entmovie.StatusAvailable))
+				Expect(m.FailureReason).To(BeEmpty())
+			}
+		})
+
+		It("wants a movie again when its only file is missing from disk", func() {
+			now := time.Now()
+			client.MediaFile.Create().
+				SetPath("/movies/gone.mkv").SetSize(1).SetQuality("1080p").
+				SetSource(mediafile.SourceAuto).SetMissingSince(now).
+				SetMissingConfirmedAt(now).SetMovieID(movieID).SaveX(ctx)
+			rec := createRec("gone", downloadrecord.StatusDownloading)
+			Expect(
+				store.RejectDownloadingRecord(
+					ctx,
+					rec.ID,
+					downloadrecord.RejectedReasonHeld,
+					"blocked",
+				),
+			).
+				To(Succeed())
+
+			Expect(client.Movie.GetX(ctx, movieID).Status).
+				To(Equal(entmovie.StatusWanted))
+		})
+
+		It("leaves a title another download covers downloading", func() {
+			Expect(client.Movie.UpdateOneID(movieID).
+				SetStatus(entmovie.StatusDownloading).Exec(ctx)).To(Succeed())
+			rec := createRec("first", downloadrecord.StatusDownloading)
+			createRec("second", downloadrecord.StatusDownloading)
+			Expect(
+				store.RejectDownloadingRecord(
+					ctx,
+					rec.ID,
+					downloadrecord.RejectedReasonHeld,
+					"blocked",
+				),
+			).
+				To(Succeed())
+			Expect(client.Movie.GetX(ctx, movieID).Status).
+				To(Equal(entmovie.StatusDownloading))
+
+			By("and an episode the same way")
+			ep, epID := createEpisodeRec(9240)
+			_, err := store.CreateDownloadRecord(ctx, CreateDownloadRecordParams{
+				Title: "other", Size: 1, TorrentHash: "ep-second",
+				Status:             downloadrecord.StatusDownloading,
+				EpisodeID:          epID,
+				DownloadClientName: clientName,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(client.Episode.UpdateOneID(epID).
+				SetStatus(episode.StatusDownloading).Exec(ctx)).To(Succeed())
+			Expect(store.HoldDownloadRecord(ctx, ep.ID, reasons)).To(Succeed())
+			Expect(
+				store.FailHeldDownloadRecord(
+					ctx,
+					ep.ID,
+					downloadrecord.RejectedReasonHeld,
+					"rejected",
+					true,
+				),
+			).
+				To(Succeed())
+			Expect(client.Episode.GetX(ctx, epID).Status).
+				To(Equal(episode.StatusDownloading))
+		})
+
 		It("reverts a rejected episode to wanted on either path", func() {
 			for i, requeue := range []bool{true, false} {
 				rec, epID := createEpisodeRec(9200 + uint32(i))
 				Expect(store.HoldDownloadRecord(ctx, rec.ID, reasons)).To(Succeed())
 				Expect(
-					store.FailHeldDownloadRecord(ctx, rec.ID, "rejected", requeue),
+					store.FailHeldDownloadRecord(
+						ctx,
+						rec.ID,
+						downloadrecord.RejectedReasonHeld,
+						"rejected",
+						requeue,
+					),
 				).
 					To(Succeed())
 
@@ -2578,7 +3254,15 @@ var _ = Describe("Download record store", Label("integration", "db"), func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(store.HoldDownloadRecord(ctx, rec.ID, reasons)).To(Succeed())
 
-			Expect(store.FailHeldDownloadRecord(ctx, rec.ID, "rejected", true)).
+			Expect(
+				store.FailHeldDownloadRecord(
+					ctx,
+					rec.ID,
+					downloadrecord.RejectedReasonHeld,
+					"rejected",
+					true,
+				),
+			).
 				To(Succeed())
 
 			e, err := client.Episode.Get(ctx, epID)
@@ -2648,7 +3332,15 @@ var _ = Describe("Download record store", Label("integration", "db"), func() {
 			func() {
 				rec, ids, _ := createPackRec(9230)
 				Expect(store.HoldDownloadRecord(ctx, rec.ID, reasons)).To(Succeed())
-				Expect(store.FailHeldDownloadRecord(ctx, rec.ID, "rejected", true)).
+				Expect(
+					store.FailHeldDownloadRecord(
+						ctx,
+						rec.ID,
+						downloadrecord.RejectedReasonHeld,
+						"rejected",
+						true,
+					),
+				).
 					To(Succeed())
 
 				Expect(statuses(ids)).To(Equal([]episode.Status{
@@ -2687,7 +3379,13 @@ var _ = Describe("Download record store", Label("integration", "db"), func() {
 				rec := createRec(hash, downloadrecord.StatusImporting)
 				Expect(store.HoldDownloadRecord(ctx, rec.ID, reasons)).To(Succeed())
 				Expect(
-					store.FailHeldDownloadRecord(ctx, rec.ID, "rejected", requeue),
+					store.FailHeldDownloadRecord(
+						ctx,
+						rec.ID,
+						downloadrecord.RejectedReasonHeld,
+						"rejected",
+						requeue,
+					),
 				).To(Succeed())
 
 				got, err := client.DownloadRecord.Get(ctx, rec.ID)
@@ -2724,7 +3422,15 @@ var _ = Describe("Download record store", Label("integration", "db"), func() {
 				QuerySeason().QueryTvShow().OnlyID(ctx)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(store.HoldDownloadRecord(ctx, rec.ID, reasons)).To(Succeed())
-			Expect(store.FailHeldDownloadRecord(ctx, rec.ID, "rejected", true)).
+			Expect(
+				store.FailHeldDownloadRecord(
+					ctx,
+					rec.ID,
+					downloadrecord.RejectedReasonHeld,
+					"rejected",
+					true,
+				),
+			).
 				To(Succeed())
 
 			bl, err := store.RejectedReleases(ctx)
@@ -2734,25 +3440,44 @@ var _ = Describe("Download record store", Label("integration", "db"), func() {
 			Expect(bl.Movie(movieID, "eh", "t")).To(BeFalse())
 		})
 
-		It("takes a release off the blocklist when its record is retried", func() {
+		It("refuses to retry a rejected record, whose files are gone", func() {
 			rec := createRec("retry", downloadrecord.StatusImporting)
 			Expect(store.HoldDownloadRecord(ctx, rec.ID, reasons)).To(Succeed())
-			Expect(store.FailHeldDownloadRecord(ctx, rec.ID, "rejected", true)).
+			Expect(
+				store.FailHeldDownloadRecord(
+					ctx,
+					rec.ID,
+					downloadrecord.RejectedReasonHeld,
+					"rejected",
+					true,
+				),
+			).
 				To(Succeed())
-			Expect(store.RetryFailedDownloadRecord(ctx, rec.ID)).To(Succeed())
+			Expect(ent.IsNotFound(store.RetryFailedDownloadRecord(ctx, rec.ID))).
+				To(BeTrue())
 
-			got, err := client.DownloadRecord.Get(ctx, rec.ID)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(got.Rejected).To(BeFalse())
+			got := client.DownloadRecord.GetX(ctx, rec.ID)
+			Expect(got.Status).To(Equal(downloadrecord.StatusFailed))
+			Expect(got.Rejected).To(BeTrue())
+			Expect(client.Movie.GetX(ctx, movieID).Status).
+				To(Equal(entmovie.StatusWanted))
 			bl, err := store.RejectedReleases(ctx)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(bl.Movie(movieID, "retry", "t")).To(BeFalse())
+			Expect(bl.Movie(movieID, "retry", "t")).To(BeTrue())
 		})
 
 		It("keeps a rejected record past the failed-record retention", func() {
 			rec := createRec("kept", downloadrecord.StatusImporting)
 			Expect(store.HoldDownloadRecord(ctx, rec.ID, reasons)).To(Succeed())
-			Expect(store.FailHeldDownloadRecord(ctx, rec.ID, "rejected", true)).
+			Expect(
+				store.FailHeldDownloadRecord(
+					ctx,
+					rec.ID,
+					downloadrecord.RejectedReasonHeld,
+					"rejected",
+					true,
+				),
+			).
 				To(Succeed())
 			plain := createRec("plain", downloadrecord.StatusFailed)
 
@@ -3073,7 +3798,15 @@ var _ = Describe("Album import failure", Label("integration", "db"), func() {
 		Expect(store.HoldDownloadRecord(ctx, rec.ID, []schema.HoldReason{
 			{Check: "tracks", Expected: "11", Actual: "1"},
 		})).To(Succeed())
-		Expect(store.FailHeldDownloadRecord(ctx, rec.ID, "rejected", false)).
+		Expect(
+			store.FailHeldDownloadRecord(
+				ctx,
+				rec.ID,
+				downloadrecord.RejectedReasonHeld,
+				"rejected",
+				false,
+			),
+		).
 			To(Succeed())
 
 		Expect(albumNow().Status).To(Equal(entalbum.StatusFailed))
@@ -3111,7 +3844,15 @@ var _ = Describe("Album import failure", Label("integration", "db"), func() {
 		Expect(store.HoldDownloadRecord(ctx, rec.ID, []schema.HoldReason{
 			{Check: "tracks", Expected: "11", Actual: "1"},
 		})).To(Succeed())
-		Expect(store.FailHeldDownloadRecord(ctx, rec.ID, "rejected", false)).
+		Expect(
+			store.FailHeldDownloadRecord(
+				ctx,
+				rec.ID,
+				downloadrecord.RejectedReasonHeld,
+				"rejected",
+				false,
+			),
+		).
 			To(Succeed())
 
 		got := albumNow()

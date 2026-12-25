@@ -19,8 +19,7 @@ export type EpisodeStatus =
 	| "paused"
 
 	| "available"
-	| "unaired"
-	| "skipped";
+	| "unaired";
 
 // Monitoring presets accepted by POST /series and PATCH /series/{id}.
 export type MonitoringPreset =
@@ -433,6 +432,9 @@ export type SearchResult = {
 	// When this exact release was last grabbed for the queried item, from its
 	// download history. Absent when it never was.
 	previously_grabbed_at?: string;
+	// When this release was blocked for the queried item. A manual grab still
+	// takes it.
+	blocked_at?: string;
 };
 
 // A season or whole-series release's torrent read against the show before
@@ -605,7 +607,7 @@ export type UpcomingEpisode = {
 
 // A release on a monitored artist's discography, dated to the day. Album and
 // book rows carry the item's real state: a release day that has passed can be
-// grabbed, paused or skipped like any episode.
+// grabbed, paused or skipped.
 export type UpcomingStatus = "wanted" | "downloading" | "available" | "paused" | "skipped" | "failed";
 
 export type UpcomingAlbum = {
@@ -671,12 +673,28 @@ export type LibraryArrival = {
 };
 export type LibraryArrivals = { items: LibraryArrival[] };
 
+// GET /library/summary: what each library holds, wants and has on its way,
+// each in its own unit (movies, episodes, releases, shelf titles).
+export type LibraryFigures = {
+	total: number;
+	available: number;
+	downloading: number;
+	wanted: number;
+};
+export type LibrarySummary = {
+	movies: LibraryFigures;
+	series: LibraryFigures & { shows: number };
+	music: LibraryFigures & { artists: number };
+	books: LibraryFigures & { books: number; series: number };
+};
+
 export type ActivityType =
 	| "grabbed"
 	| "download_completed"
 	| "download_failed"
 	| "download_cancelled"
 	| "grab_widened"
+	| "download_replaced"
 	| "imported"
 	| "import_failed"
 	| "import_held_for_review"
@@ -727,10 +745,13 @@ export type ActivityList = {
 
 // Live download queue (GET /activity/queue) — DownloadRecords still in
 // flight, enriched with client telemetry.
+// season and episode are those of the one episode the record is filed under;
+// scope says what the download covers, and is absent on older records.
 export type EpisodeRef = {
 	show_title: string;
 	season: number;
 	episode: number;
+	scope?: "episode" | "season" | "series";
 	series_id?: number;
 };
 
@@ -845,6 +866,15 @@ export type QueueEntry = {
 	progress: number;
 	download_speed?: number;
 	eta?: number;
+	// Seconds without receiving anything, pauses and the like left out.
+	idle_seconds?: number;
+	// Another release can take over from it.
+	can_replace?: boolean;
+	// What will become of a stalled download on its own, and when; absent when
+	// nothing is planned.
+	next_step?: "replace" | "refuse" | "search_again" | "stays" | "unmarked" | "old_client" | "other_download" | "client_hold" | "limit";
+	next_step_at?: string;
+	next_step_release?: string;
 	failure_reason?: string;
 	hold_reasons?: HoldReason[];
 	// Omitted entirely when "skipped" — no selection was ever applied, and the
@@ -890,9 +920,22 @@ export type PendingPreview = {
 	unmatched: number;
 };
 
+// held: rejected from the held-download dialog. unusable: Streamline cannot
+// import what it holds.
+export type BlockedReason = "held" | "by_hand" | "unusable" | "stalled";
 export type HistoryEntry = {
 	id: number;
 	status: "completed" | "failed";
+	// The import can run again: it failed, and its files are still there.
+	retryable: boolean;
+	// Set when the release is blocked for its title: the automatic searches
+	// skip it.
+	blocked_at?: string;
+	blocked_reason?: BlockedReason;
+	// The release that took over when this one stalled, and how long it had
+	// received nothing by then.
+	replaced_by?: string;
+	idle_seconds?: number;
 	title: string;
 	quality?: string;
 	release_group?: string;
@@ -1044,10 +1087,13 @@ export type LibraryConfig = {
 };
 
 // library.music_editions: the editions an album follows when nobody picked
-// one, each list preferred first. Either list is optional on a patch.
+// one, each list preferred first, and which of a censored and an uncensored
+// release wins. Every field is optional on a patch.
+export type MusicEditionLyrics = "uncensored" | "censored" | "any";
 export type MusicEditionsConfig = {
 	formats: ("digital" | "cd" | "vinyl" | "cassette")[];
 	countries: string[];
+	lyrics: MusicEditionLyrics;
 };
 
 // library.music_tags: what Streamline writes into music files. Every field is
@@ -1069,6 +1115,8 @@ export type DownloadConfig = {
 	selection_grace: string;
 	space_check: boolean;
 	space_reserve_gb: number;
+	// A Go duration of at least 1h, or "off".
+	stall_timeout: string;
 };
 
 // The api keys are write-only: the response says whether one is configured
@@ -1475,6 +1523,23 @@ export type DownloadClientType =
 	| "builtin";
 export type DownloadClientAuth = "password" | "api_key";
 
+// Added to a connection test that succeeded: new downloads would not be
+// imported from where the client saves them.
+export type DownloadClientSaveWarning = {
+	code:
+		| "manual_management"
+		| "category_no_path"
+		| "folder_unreachable"
+		| "outside_allowed_roots";
+	client_path: string;
+	mapped_path: string;
+	download_path: string;
+};
+
+export type DownloadClientTestResult = {
+	warning?: DownloadClientSaveWarning;
+};
+
 export type DownloadClient = {
 	name: string;
 	client_type: DownloadClientType;
@@ -1523,7 +1588,10 @@ export type TorrentStatus =
 	| "paused"
 	| "fetching"
 	| "stalled"
-	| "checking";
+	| "checking"
+	// Listed from what the engine stored while it re-adds its torrents after
+	// a start; nothing live is known about the row yet.
+	| "restoring";
 
 export type TorrentFilePriority = "skip" | "normal" | "high";
 
@@ -1610,6 +1678,9 @@ export type TorrentPendingRemoval = {
 export type TorrentList = {
 	items: Torrent[];
 	pending_removals: TorrentPendingRemoval[];
+	// Set while the engine re-adds its torrents after a start. Every request
+	// about one torrent, and an add, waits server-side until it is gone.
+	restoring?: { done: number; total: number };
 	refreshed_at: string;
 };
 
@@ -1663,6 +1734,8 @@ export type Schedule = {
 	interval: string;
 	paused: boolean;
 	system: boolean;
+	// Runs once, at startup: no interval, no next run, no pause.
+	once: boolean;
 	running: boolean;
 	status: ScheduleStatus;
 	last_started_at: string | null;

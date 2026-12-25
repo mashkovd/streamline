@@ -532,6 +532,82 @@ auth:
 				Expect(err).To(MatchError(ContainSubstring("auth.oidc")))
 			})
 
+			It("rejects an auth.oidc id outside a-z, 0-9, _ and -", func() {
+				err := loadWith(`auth:
+  oidc:
+    - id: Keycloak
+      issuer: https://strong.example.com
+      client_id: streamline
+      client_secret: secret
+`)
+				Expect(
+					err,
+				).To(MatchError(ContainSubstring(`"Keycloak": id may hold`)))
+			})
+
+			It("accepts a former name that id would refuse", func() {
+				Expect(loadWith(`auth:
+  oidc:
+    - name: Keycloak
+      issuer: https://strong.example.com
+      client_id: streamline
+      client_secret: secret
+`)).To(Succeed())
+			})
+
+			It("rejects a provider whose id and name differ", func() {
+				err := loadWith(`auth:
+  oidc:
+    - id: keycloak
+      name: kc
+      issuer: https://strong.example.com
+      client_id: streamline
+      client_secret: secret
+`)
+				Expect(err).To(MatchError(ContainSubstring("differs from id")))
+			})
+
+			It("rejects a provider with neither id nor name", func() {
+				err := loadWith(`auth:
+  oidc:
+    - label: Keycloak
+      issuer: https://strong.example.com
+      client_id: streamline
+      client_secret: secret
+`)
+				Expect(err).To(HaveOccurred())
+			})
+
+			It("rejects an id that is another provider's name", func() {
+				err := loadWith(`auth:
+  oidc:
+    - name: kc
+      issuer: https://strong.example.com
+      client_id: streamline
+      client_secret: secret
+      allow_admin: true
+    - id: kc
+      label: Keycloak
+      issuer: https://weak.example.com
+      client_id: streamline
+      client_secret: secret
+`)
+				Expect(err).To(
+					MatchError(ContainSubstring(`duplicate provider id "kc"`)),
+				)
+			})
+
+			It("accepts a provider with an id and a label", func() {
+				Expect(loadWith(`auth:
+  oidc:
+    - id: keycloak
+      label: Keycloak
+      issuer: https://strong.example.com
+      client_id: streamline
+      client_secret: secret
+`)).To(Succeed())
+			})
+
 			It("accepts two providers with distinct names", func() {
 				Expect(loadWith(`auth:
   oidc:
@@ -1253,6 +1329,54 @@ var _ = Describe("MissingFileWait", Label("unit", "config"), func() {
 	It("defaults to seven days", func() {
 		Expect(defaults()["library.missing_file_redownload_after"]).To(Equal("168h"))
 	})
+})
+
+var _ = Describe("download.stall_timeout", Label("unit", "config"), func() {
+	DescribeTable("reads the wait, and is off on a value it cannot read",
+		func(raw string, wait time.Duration, off bool) {
+			gotWait, gotOff := DownloadConfig{StallTimeout: raw}.StallWait()
+			Expect(gotWait).To(Equal(wait))
+			Expect(gotOff).To(Equal(off))
+		},
+		Entry("six hours", "6h", 6*time.Hour, false),
+		Entry("the shortest", "1h", time.Hour, false),
+		Entry("shorter", "59m", time.Duration(0), true),
+		Entry("off", "off", time.Duration(0), true),
+		Entry("a typo", "nonsense", time.Duration(0), true),
+		Entry("an empty value", "", time.Duration(0), true),
+	)
+
+	It("is off for a file that does not name it, and 6h in a new one", func() {
+		Expect(LoadReader(strings.NewReader("data_dir: /tmp/x\n"))).To(Succeed())
+		_, off := Get().Download.StallWait()
+		Expect(off).To(BeTrue())
+
+		var file bytes.Buffer
+		Expect(DumpDefaults(&file)).To(Succeed())
+		Expect(LoadReader(&file)).To(Succeed())
+		wait, off := Get().Download.StallWait()
+		Expect(off).To(BeFalse())
+		Expect(wait).To(Equal(6 * time.Hour))
+	})
+
+	DescribeTable("in a file", func(raw string, ok bool) {
+		err := LoadReader(strings.NewReader(
+			"data_dir: /tmp/x\ndownload:\n  stall_timeout: " + raw + "\n"))
+		if ok {
+			Expect(err).NotTo(HaveOccurred())
+			return
+		}
+		Expect(err).To(MatchError(ContainSubstring("download.stall_timeout")))
+	},
+		Entry("a duration", "90m", true),
+		Entry("off", "\"off\"", true),
+		// YAML 1.1 parsers hand an unquoted off over as false.
+		Entry("a boolean", "false", true),
+		Entry("too short", "30m", false),
+		Entry("negative", "-6h", false),
+		Entry("zero", "0", false),
+		Entry("a typo", "six", false),
+	)
 })
 
 var _ = Describe("ScheduleConfig.Field", Label("unit", "config"), func() {

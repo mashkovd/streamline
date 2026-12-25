@@ -98,7 +98,7 @@ Traces, metrics and logs are all batch-exported to that single endpoint.
 `otel.environment` fills `deployment.environment.name` on the resource. Two installs exporting to one collector are otherwise indistinguishable; the resource also carries host and OS attributes, and honours `OTEL_RESOURCE_ATTRIBUTES`.
 
 > [!NOTE]
-> `log.app.enabled: false` disables the **stderr sink only**. Traces, metrics and OTLP-exported logs continue as long as `otel.endpoint` is set. (Before v3.1 it disabled the whole pipeline.)
+> `log.app.enabled: false` disables the **stderr sink only**. Traces, metrics and OTLP-exported logs continue as long as `otel.endpoint` is set. (Before 3.1.0 it disabled the whole pipeline — see [Upgrading](Upgrading#310).)
 
 If the collector is unreachable, the export failure is logged to stderr as `opentelemetry export failed`, at most once a minute. Silence there means export is working — or that `log.app.enabled` is false.
 
@@ -126,14 +126,16 @@ Beyond those, the series worth building alerts on:
 
 | Metric | What it answers |
 | --- | --- |
-| `streamline.scheduler.job.last_success_unixtime` | "Has this background job stopped running?" A job that silently dies produces no errors to count — only a timestamp that stops advancing. |
+| `streamline.scheduler.job.last_success_unixtime` | "Has this background job stopped running?" A job that silently dies produces no errors to count — only a timestamp that stops advancing. Only jobs on an interval report it; a [job that runs once](Scheduled-Jobs#jobs-that-run-once) does not. |
 | `streamline.download.client_reachable` | Whether each download client answered its last call. `0` for more than a few minutes means the client is down. |
 | `streamline.bittorrent.stalled_torrents` | Incomplete torrents with no peers, not counting one that is checking its data. |
 | `streamline.bittorrent.pending_data_removals` | Removed torrents whose files could not be deleted yet. Retried every minute; a value that stays up is a permission or storage problem. |
+| `streamline.library.pending_file_removals` · `streamline.download.pending_torrent_removals` | Files and torrents of titles deleted with their files that are not gone yet. Retried every minute; a value that stays up is a permission problem, an offline library folder or a download client that is down. The log names each file and the reason. |
 | `streamline.transcoding.running` vs `.max_concurrent` | Saturated or stalled. Queue depth is `streamline_transcode_jobs_by_status{status="queued"}`. |
 | `streamline.importer.outcomes` | Imports by `held` / `failed` / `terminal` / `succeeded`; `streamline.importer.queued` is the backlog. |
 | `streamline.indexer.queries` / `.feeds` | Per-indexer outcome, split into `unauthorized`, `timeout`, `unreachable`, `bad_response`, `bad_request`, `unexpected_status`, `misconfigured` and, for built-in indexers, `login_failed` and `challenge` — an expired API key and a dead tracker are different problems. `bad_request` is a tracker refusing the search itself (Jackett does this for an id its tracker cannot search by); Streamline then asks again with a wider search, and a retry that fails is counted as `retry_<outcome>`. |
 | `streamline.mediaserver.refreshes` | Per-server refresh outcome; catches Plex failing while Jellyfin works. `scope` says whether the server rescanned the changed folders or its whole library — a steady `library` usually means a missing path mapping. |
+| `streamline.download.stalled` | Stalled downloads acted on, by `outcome`: `replaced`, `replaced_by_hand`, `refused`, `no_other_release`, `moved_on` (it came back to life, or its title did, before anything changed), `failed`. |
 | `streamline.auth.api_rejections` | Rejected `/api/v1` authentication by method and reason. |
 | `streamline.auth.ratelimit.table_full` | **Any non-zero rate means the login rate limiter has stopped limiting.** |
 | `streamline_requests_by_status{status="pending"}` | Request backlog. `streamline_movies_by_status` covers the wanted count, `streamline_episodes_by_status` wanted and downloading. |
