@@ -91,7 +91,7 @@ func runMigrations(
 	// migration that left it dirty is the one to restore.
 	var late [][]uint
 	if verr == nil && !dirty {
-		if late, err = missedMigrations(ctx, db, before); err != nil {
+		if late, err = missedMigrations(ctx, db, src, before); err != nil {
 			return err
 		}
 		_, nextErr := src.Next(before)
@@ -172,11 +172,26 @@ func runMigrations(
 
 // missedMigrations returns the lateMigrations groups a clean database at version
 // is past and did not run.
+//
+// A version src does not hold was written by a release this binary knows
+// nothing about, so its schema is not one the groups may touch: rebuilding a
+// table from this binary's column list would drop a column that release added.
+// It has no group to run, and Up refuses it with nothing changed.
 func missedMigrations(
 	ctx context.Context,
 	db *sql.DB,
+	src source.Driver,
 	version uint,
 ) ([][]uint, error) {
+	r, _, err := src.ReadUp(version)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read migration %d: %w", version, err)
+	}
+	r.Close()
+
 	var missed [][]uint
 	for _, g := range lateMigrations {
 		if version < g.versions[len(g.versions)-1] {

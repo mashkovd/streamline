@@ -194,6 +194,18 @@ var _ = Describe("late migrations", Label("integration", "db"), func() {
 		seedTMDBShow(db)
 		return db
 	}
+	// officialDatabase is upstream's newest release, which never ran the
+	// fork's file.
+	officialDatabase := func() *sql.DB {
+		GinkgoHelper()
+		db := open()
+		migrateTo(db, upstream(), lastSharedVersion)
+		seed(db)
+		latest, err := LatestSchemaVersion()
+		Expect(err).NotTo(HaveOccurred())
+		migrateTo(db, upstream(), latest)
+		return db
+	}
 	expectForkUpgraded := func(db *sql.DB) {
 		GinkgoHelper()
 		want := reference()
@@ -265,26 +277,19 @@ var _ = Describe("late migrations", Label("integration", "db"), func() {
 		},
 		Entry("upstream's files on a fork database", forkDatabase,
 			"new_media_events", expectForkUpgraded),
-		Entry("the fork's file on an official database", func() *sql.DB {
-			db := open()
-			migrateTo(db, upstream(), lastSharedVersion)
-			seed(db)
-			latest, err := LatestSchemaVersion()
-			Expect(err).NotTo(HaveOccurred())
-			migrateTo(db, upstream(), latest)
-			return db
-		}, "new_tv_shows", func(db *sql.DB) {
-			want := reference()
-			Expect(schema(db)).To(Equal(schema(want)))
-			Expect(data(db)).To(Equal(data(want)))
-		}),
+		Entry("the fork's file on an official database", officialDatabase,
+			"new_tv_shows", func(db *sql.DB) {
+				want := reference()
+				Expect(schema(db)).To(Equal(schema(want)))
+				Expect(data(db)).To(Equal(data(want)))
+			}),
 	)
 
 	It("continues after a stop between the late files and the rest", func() {
 		db := forkDatabase()
 		src, err := iofs.New(migrationsFS, "migrations")
 		Expect(err).NotTo(HaveOccurred())
-		late, err := missedMigrations(ctx, db, tmdbTVIdentityVersion)
+		late, err := missedMigrations(ctx, db, src, tmdbTVIdentityVersion)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(late).To(HaveLen(1))
 		exec(db, "PRAGMA foreign_keys = off")
@@ -310,6 +315,39 @@ var _ = Describe("late migrations", Label("integration", "db"), func() {
 			})).To(MatchError("disk full"))
 			Expect(schema(db)).To(Equal(before))
 		},
+	)
+
+	// The schema of a release this binary does not know may hold columns the
+	// late files would drop. Both histories miss a group here, so either would
+	// be rewritten.
+	DescribeTable("refuses a version it does not carry and changes nothing",
+		func(build func() *sql.DB, version uint) {
+			db := build()
+			exec(db, "ALTER TABLE tv_shows ADD COLUMN future_note text")
+			exec(db, "UPDATE tv_shows SET future_note = 'kept'")
+			exec(
+				db,
+				fmt.Sprintf("UPDATE schema_migrations SET version = %d", version),
+			)
+			wantSchema, wantData := schema(db), data(db)
+
+			Expect(runMigrations(ctx, db, func(context.Context, uint) error {
+				return errors.New("nothing to back up for")
+			})).To(MatchError(ContainSubstring(
+				"no migration found for version %d", version)))
+			Expect(schema(db)).To(Equal(wantSchema))
+			Expect(data(db)).To(Equal(wantData))
+		},
+		Entry("an official database of a newer release",
+			officialDatabase, uint(99991231235959)),
+		Entry("an official database between two known versions",
+			officialDatabase, uint(tmdbTVIdentityVersion+1)),
+		Entry("a fork database of a newer release",
+			forkDatabase, uint(99991231235959)),
+		Entry("a fork database between two known versions",
+			forkDatabase, uint(tmdbTVIdentityVersion+1)),
+		Entry("a fork database past the first group only",
+			forkDatabase, uint(20261215000000)),
 	)
 
 	It("leaves an upgraded database that can go all the way down", func() {
