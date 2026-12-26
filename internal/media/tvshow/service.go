@@ -231,19 +231,26 @@ func (s *Service) Add(
 // restarts without changing the SQLite schema. Include creation time so
 // an orphaned marker cannot redirect a later import of the same title.
 func sourceFile(root string, show *ent.TVShow) string {
-	return filepath.Join(root, "tmdb-tv", fmt.Sprintf("%d-%d-%d", show.ID, show.TvdbID, show.CreateTime.UnixNano()))
+	return filepath.Join(
+		root,
+		"tmdb-tv",
+		fmt.Sprintf("%d-%d-%d", show.ID, show.TvdbID, show.CreateTime.UnixNano()),
+	)
 }
+
 func recordSource(root string, show *ent.TVShow) error {
 	name := sourceFile(root, show)
-	if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	//nolint:gosec // under data_dir, the name is made of numbers
+	f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
 	return f.Close()
 }
+
 func usesTMDB(root string, show *ent.TVShow) (bool, error) {
 	st, err := os.Lstat(sourceFile(root, show))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -258,13 +265,22 @@ func usesTMDB(root string, show *ent.TVShow) (bool, error) {
 	return true, nil
 }
 
-func (s *Service) AddManualSeries(ctx context.Context, d *metadata.TVDetails) (*ent.TVShow, error) {
+func (s *Service) AddManualSeries(
+	ctx context.Context,
+	d *metadata.TVDetails,
+) (*ent.TVShow, error) {
 	if d == nil || (d.TVDBID == 0 && d.TMDBTVID == 0) {
 		return nil, metadata.ErrNotFound
 	}
 	return s.addSeries(ctx, d.TVDBID, "", "", d)
 }
-func (s *Service) addSeries(ctx context.Context, tvdbID uint32, qualityProfile, preset string, manual *metadata.TVDetails) (*ent.TVShow, error) {
+
+func (s *Service) addSeries(
+	ctx context.Context,
+	tvdbID uint32,
+	qualityProfile, preset string,
+	manual *metadata.TVDetails,
+) (*ent.TVShow, error) {
 	ctx, span := tracer.Start(ctx, "tvshow.add",
 		trace.WithAttributes(
 			attribute.Int("tvdb.id", int(tvdbID)),
@@ -1200,7 +1216,8 @@ func (s *Service) RefreshOne(ctx context.Context, id uint32) (*ent.TVShow, error
 		if show.TvdbID == 0 {
 			d, err = metadata.NewTMDB().TVForRegistration(ctx, show.TmdbTvID)
 		} else {
-			d, err = metadata.NewTMDB().TVDetailsByID(ctx, show.TmdbTvID, show.TvdbID, nil)
+			d, err = metadata.NewTMDB().
+				TVDetailsByID(ctx, show.TmdbTvID, show.TvdbID, nil)
 		}
 	} else if manual {
 		d, err = metadata.NewTMDB().TVByTVDB(ctx, show.TvdbID)
@@ -1215,7 +1232,8 @@ func (s *Service) RefreshOne(ctx context.Context, id uint32) (*ent.TVShow, error
 	if err != nil {
 		return nil, otelx.RecordSpanError(span, fmt.Errorf("tvdb refresh: %w", err))
 	}
-	if show.TmdbTvID != 0 && (d == nil || d.TMDBTVID != show.TmdbTvID || d.TVDBID != show.TvdbID) {
+	if show.TmdbTvID != 0 &&
+		(d == nil || d.TMDBTVID != show.TmdbTvID || d.TVDBID != show.TvdbID) {
 		return nil, metadata.ErrSeriesIdentity
 	}
 	if err := s.db.ClearChange(

@@ -292,7 +292,12 @@ type Downloader interface {
 		result indexer.SearchResult,
 		movieID uint32,
 	) (*ent.DownloadRecord, error)
-	GrabLimited(ctx context.Context, result indexer.SearchResult, movieID uint32, limit int64) (*ent.DownloadRecord, error)
+	GrabLimited(
+		ctx context.Context,
+		result indexer.SearchResult,
+		movieID uint32,
+		limit int64,
+	) (*ent.DownloadRecord, error)
 	GrabEpisode(
 		ctx context.Context,
 		result indexer.SearchResult,
@@ -976,14 +981,39 @@ func (d *download) GrabLimited(
 	if result.Size <= 0 || result.Size > limit {
 		return nil, ErrPayloadSize
 	}
-	return d.grabWith(ctx, result, movieID, 0, 0, 0, "", nil, grabTarget{maxPayloadBytes: limit})
+	return d.grabWith(
+		ctx,
+		result,
+		movieID,
+		0,
+		0,
+		0,
+		"",
+		nil,
+		grabTarget{maxPayloadBytes: limit},
+	)
 }
 
-func (d *download) GrabTVLimited(ctx context.Context, r indexer.SearchResult, ids []uint32, limit int64) (*ent.DownloadRecord, error) {
+func (d *download) GrabTVLimited(
+	ctx context.Context,
+	r indexer.SearchResult,
+	ids []uint32,
+	limit int64,
+) (*ent.DownloadRecord, error) {
 	if len(ids) == 0 || ids[0] == 0 || r.Size <= 0 || r.Size > limit {
 		return nil, ErrPayloadSize
 	}
-	return d.grabWith(ctx, r, 0, ids[0], 0, 0, "", ids, grabTarget{maxPayloadBytes: limit})
+	return d.grabWith(
+		ctx,
+		r,
+		0,
+		ids[0],
+		0,
+		0,
+		"",
+		ids,
+		grabTarget{maxPayloadBytes: limit},
+	)
 }
 
 type scopeKey struct{}
@@ -1480,7 +1510,10 @@ func (d *download) grabWith(
 	persist := ctx
 	if episodeID != 0 && target.maxPayloadBytes > 0 {
 		var cancel context.CancelFunc
-		persist, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		persist, cancel = context.WithTimeout(
+			context.WithoutCancel(ctx),
+			5*time.Second,
+		)
 		defer cancel()
 	}
 	var record *ent.DownloadRecord

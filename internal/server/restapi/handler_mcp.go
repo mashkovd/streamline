@@ -60,7 +60,11 @@ func (c *releaseChoices) offer(choice releaseChoice, now time.Time) (string, boo
 	return id, true
 }
 
-func (c *releaseChoices) consume(id string, userID uint32, now time.Time) (releaseChoice, bool) {
+func (c *releaseChoices) consume(
+	id string,
+	userID uint32,
+	now time.Time,
+) (releaseChoice, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	choice, ok := c.entries[id]
@@ -86,11 +90,11 @@ type mcpMovieInput struct {
 
 type mcpChoiceInput struct {
 	ChoiceID string `json:"choice_id" jsonschema:"ID of the release selected from search_movie_releases"`
-	Confirm  bool   `json:"confirm" jsonschema:"True only after the user has explicitly selected this release"`
+	Confirm  bool   `json:"confirm"   jsonschema:"True only after the user has explicitly selected this release"`
 }
 
 type mcpQueueInput struct {
-	ID     ResourceID `json:"id" jsonschema:"Queue entry ID"`
+	ID     ResourceID `json:"id"     jsonschema:"Queue entry ID"`
 	Action string     `json:"action" jsonschema:"Either pause or resume"`
 }
 
@@ -129,32 +133,46 @@ func (s *Server) MediaMCPHandler() http.Handler {
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		Meta:        mcp.Meta{"ui": map[string]any{"resourceUri": releasePickerURI}},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpMovieInput) (*mcp.CallToolResult, any, error) {
-		response, err := s.SearchMovie(indexer.WithUncategorizedMovies(ctx), SearchMovieRequestObject{Id: input.MovieID})
+		response, err := s.SearchMovie(
+			indexer.WithUncategorizedMovies(ctx),
+			SearchMovieRequestObject{Id: input.MovieID},
+		)
 		if err != nil {
 			return nil, nil, errors.New("release search failed, check the indexers")
 		}
 		results, ok := response.(SearchMovie200JSONResponse)
 		if !ok {
-			return nil, nil, errors.New("movie release search failed; check the movie ID and indexers")
+			return nil, nil, errors.New(
+				"movie release search failed; check the movie ID and indexers",
+			)
 		}
 		options := make([]mcpReleaseOption, 0, min(len(results), 15))
 		now := time.Now()
+		userID := auth.ClaimsFromContext(ctx).UserID
 		for _, result := range results {
 			if !validMCPRelease(result) {
 				continue
 			}
 			id, ok := choices.offer(releaseChoice{
-				userID: auth.ClaimsFromContext(ctx).UserID, movieID: input.MovieID, release: result,
+				userID:  userID,
+				movieID: input.MovieID,
+				release: result,
 			}, now)
 			if !ok {
 				if len(options) == 0 {
-					return nil, nil, errors.New("too many pending choices, try again in ten minutes")
+					return nil, nil, errors.New(
+						"too many pending choices, try again in ten minutes",
+					)
 				}
 				break
 			}
 			options = append(options, mcpReleaseOption{
-				ID: id, Title: result.Title, Size: result.Size, Seeders: result.Seeders,
-				Resolution: result.Resolution, Indexer: result.Indexer,
+				ID:         id,
+				Title:      result.Title,
+				Size:       result.Size,
+				Seeders:    result.Seeders,
+				Resolution: result.Resolution,
+				Indexer:    result.Indexer,
 			})
 			if len(options) == 15 {
 				break
@@ -168,11 +186,19 @@ func (s *Server) MediaMCPHandler() http.Handler {
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &nonDestructive},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpChoiceInput) (*mcp.CallToolResult, any, error) {
 		if !input.Confirm {
-			return nil, nil, errors.New("confirm the selected release before starting the download")
+			return nil, nil, errors.New(
+				"confirm the selected release before starting the download",
+			)
 		}
-		choice, ok := choices.consume(input.ChoiceID, auth.ClaimsFromContext(ctx).UserID, time.Now())
+		choice, ok := choices.consume(
+			input.ChoiceID,
+			auth.ClaimsFromContext(ctx).UserID,
+			time.Now(),
+		)
 		if !ok || !validMCPRelease(choice.release) {
-			return nil, nil, errors.New("release choice is invalid, expired or already used; search again")
+			return nil, nil, errors.New(
+				"release choice is invalid, expired or already used; search again",
+			)
 		}
 		movie, err := s.movies.Get(ctx, choice.movieID)
 		if err != nil || movie == nil {
@@ -185,14 +211,23 @@ func (s *Server) MediaMCPHandler() http.Handler {
 		record, err := s.downloads.GrabLimited(ctx, release, movie.ID, maxMCPRelease)
 		switch {
 		case errors.Is(err, download.ErrPayloadSize):
-			return nil, nil, errors.New("cannot verify a payload of at most 10 GB, choose another release")
+			return nil, nil, errors.New(
+				"cannot verify a payload of at most 10 GB, choose another release",
+			)
 		case errors.Is(err, download.ErrTorrentAlreadyExists):
-			return nil, nil, errors.New("release already exists in the download client")
+			return nil, nil, errors.New(
+				"release already exists in the download client",
+			)
 		case err != nil:
-			return nil, nil, errors.New("Streamline could not dispatch the selected release, check the download client")
+			//nolint:staticcheck // ST1005: Streamline is a name
+			return nil, nil, errors.New(
+				"Streamline could not dispatch the selected release, check the download client",
+			)
 		}
 		return mcpMediaResult(map[string]any{
-			"movie_id": movie.ID, "download_id": record.ID, "dispatched_at": time.Now().UTC(),
+			"movie_id":      movie.ID,
+			"download_id":   record.ID,
+			"dispatched_at": time.Now().UTC(),
 		})
 	})
 	mcp.AddTool(server, &mcp.Tool{
@@ -215,12 +250,17 @@ func (s *Server) MediaMCPHandler() http.Handler {
 				Progress: entry.Progress, Speed: entry.DownloadSpeed, ETA: entry.Eta,
 			})
 		}
-		return mcpMediaResult(map[string]any{"items": items, "refreshed_at": queue.RefreshedAt})
+		return mcpMediaResult(
+			map[string]any{"items": items, "refreshed_at": queue.RefreshedAt},
+		)
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "control_download",
 		Description: "Pause or resume one download by ID from download_queue.",
-		Annotations: &mcp.ToolAnnotations{DestructiveHint: &nonDestructive, IdempotentHint: true},
+		Annotations: &mcp.ToolAnnotations{
+			DestructiveHint: &nonDestructive,
+			IdempotentHint:  true,
+		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpQueueInput) (*mcp.CallToolResult, any, error) {
 		return s.mcpControlDownload(ctx, input)
 	})
@@ -230,7 +270,11 @@ func (s *Server) MediaMCPHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		claims := auth.ClaimsFromContext(r.Context())
 		if claims == nil || claims.UserID == 0 || !auth.IsAdmin(r.Context()) {
-			http.Error(w, "MCP requires an authenticated administrator", http.StatusForbidden)
+			http.Error(
+				w,
+				"MCP requires an authenticated administrator",
+				http.StatusForbidden,
+			)
 			return
 		}
 		mcpHTTP.ServeHTTP(w, r)
@@ -245,14 +289,23 @@ func validMCPRelease(release SearchResult) bool {
 		(release.Rejected == nil || !*release.Rejected)
 }
 
-func (s *Server) mcpControlDownload(ctx context.Context, input mcpQueueInput) (*mcp.CallToolResult, any, error) {
+func (s *Server) mcpControlDownload(
+	ctx context.Context,
+	input mcpQueueInput,
+) (*mcp.CallToolResult, any, error) {
 	var response any
 	var err error
 	switch input.Action {
 	case "pause":
-		response, err = s.PauseQueueItem(ctx, PauseQueueItemRequestObject{Id: input.ID})
+		response, err = s.PauseQueueItem(
+			ctx,
+			PauseQueueItemRequestObject{Id: input.ID},
+		)
 	case "resume":
-		response, err = s.ResumeQueueItem(ctx, ResumeQueueItemRequestObject{Id: input.ID})
+		response, err = s.ResumeQueueItem(
+			ctx,
+			ResumeQueueItemRequestObject{Id: input.ID},
+		)
 	default:
 		return nil, nil, errors.New("action must be pause or resume")
 	}

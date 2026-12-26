@@ -478,13 +478,17 @@ func (db *DB) FindTVShowByID(ctx context.Context, id uint32) (*ent.TVShow, error
 		Only(ctx)
 }
 
-func (db *DB) FindTVShowByTMDBTVID(ctx context.Context, id uint32) (*ent.TVShow, error) {
+func (db *DB) FindTVShowByTMDBTVID(
+	ctx context.Context,
+	id uint32,
+) (*ent.TVShow, error) {
 	row, err := db.client.TVShow.Query().Where(tvshow.TmdbTvIDEQ(id)).Only(ctx)
 	if ent.IsNotFound(err) {
 		return nil, nil
 	}
 	return row, err
 }
+
 func (db *DB) FindTVShowByTVDBID(
 	ctx context.Context,
 	tvdbID uint32,
@@ -588,7 +592,10 @@ func (db *DB) SetTVShowRefreshedAt(
 // tree still describes the old show until the caller reconciles it, so this is
 // never useful on its own — see tvshow.Service.Reidentify.
 func (db *DB) SetTVShowTVDBID(ctx context.Context, id, tvdbID uint32) error {
-	return db.client.TVShow.UpdateOneID(id).ClearTmdbTvID().SetTvdbID(tvdbID).Exec(ctx)
+	return db.client.TVShow.UpdateOneID(id).
+		ClearTmdbTvID().
+		SetTvdbID(tvdbID).
+		Exec(ctx)
 }
 
 // DetachEpisodeMediaFiles clears the episode edge on every media file under

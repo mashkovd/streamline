@@ -17,7 +17,11 @@ type mcpStatusInput struct {
 	DownloadID uint32 `json:"download_id" jsonschema:"Download ID returned by start_movie_download or item ID from download_queue"`
 }
 
-func (s *Server) mcpDownloadStatus(ctx context.Context, _ *mcp.CallToolRequest, input mcpStatusInput) (*mcp.CallToolResult, any, error) {
+func (s *Server) mcpDownloadStatus(
+	ctx context.Context,
+	_ *mcp.CallToolRequest,
+	input mcpStatusInput,
+) (*mcp.CallToolResult, any, error) {
 	rec, err := s.store.FindDownloadRecordByID(ctx, input.DownloadID)
 	if ent.IsNotFound(err) {
 		return nil, nil, errors.New("download not found or history expired")
@@ -25,7 +29,12 @@ func (s *Server) mcpDownloadStatus(ctx context.Context, _ *mcp.CallToolRequest, 
 	if err != nil || rec == nil {
 		return nil, nil, errors.New("could not read download history")
 	}
-	result := map[string]any{"download_id": rec.ID, "title": rec.Title, "status": rec.Status, "updated_at": rec.UpdateTime}
+	result := map[string]any{
+		"download_id": rec.ID,
+		"title":       rec.Title,
+		"status":      rec.Status,
+		"updated_at":  rec.UpdateTime,
+	}
 	if rec.Status == downloadrecord.StatusCompleted && rec.ImportedAt != nil {
 		result["imported_at"] = rec.ImportedAt
 		result["jellyfin"] = moviePlaybackStatus(ctx, rec)

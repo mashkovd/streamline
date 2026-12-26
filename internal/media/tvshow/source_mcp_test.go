@@ -1,10 +1,11 @@
 package tvshow
 
 import (
-	"github.com/datahearth/streamline/ent"
-	"github.com/datahearth/streamline/internal/db"
 	"testing"
 	"time"
+
+	"github.com/datahearth/streamline/ent"
+	"github.com/datahearth/streamline/internal/db"
 )
 
 func TestSeriesSource(t *testing.T) {
@@ -39,7 +40,8 @@ func TestSeriesRoundTrip(t *testing.T) {
 	defer client.Close()
 	dir := t.TempDir()
 	now := time.Now().Add(-time.Hour)
-	show, err := db.New(client).CreateTVShow(ctx, db.CreateTVShowParams{Title: "Example", TvdbID: 19, Unmonitored: true, RecordSource: func(sh *ent.TVShow) error { return recordSource(dir, sh) }, Seasons: []db.SeasonSeed{{Number: 1, Unmonitored: true, Episodes: []db.EpisodeSeed{{Number: 1, Title: "Pilot", AirDate: &now}}}}})
+	show, err := db.New(client).
+		CreateTVShow(ctx, db.CreateTVShowParams{Title: "Example", TvdbID: 19, Unmonitored: true, RecordSource: func(sh *ent.TVShow) error { return recordSource(dir, sh) }, Seasons: []db.SeasonSeed{{Number: 1, Unmonitored: true, Episodes: []db.EpisodeSeed{{Number: 1, Title: "Pilot", AirDate: &now}}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +70,8 @@ func TestTMDBOnlySeries(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, err := store.FindTVShowByTMDBTVID(ctx, id)
-		if err != nil || got == nil || got.ID != show.ID || got.TvdbID != 0 || got.Monitored {
+		if err != nil || got == nil || got.ID != show.ID || got.TvdbID != 0 ||
+			got.Monitored {
 			t.Fatal("identity", err)
 		}
 		if _, err := store.CreateTVShow(ctx, p); err == nil {

@@ -234,7 +234,10 @@ func (s *Service) Add(
 
 // AddUnmonitored registers a movie for manual selection. Set the flag in the
 // insert so a concurrent RSS scan cannot grab a release before confirmation.
-func (s *Service) AddUnmonitored(ctx context.Context, tmdbID uint32) (*ent.Movie, error) {
+func (s *Service) AddUnmonitored(
+	ctx context.Context,
+	tmdbID uint32,
+) (*ent.Movie, error) {
 	monitored := false
 	m, _, err := s.add(ctx, tmdbID, "", &monitored)
 	return m, err

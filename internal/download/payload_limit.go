@@ -9,11 +9,18 @@ import (
 	"github.com/anacrolix/torrent/metainfo"
 )
 
-var ErrPayloadSize = errors.New("torrent payload exceeds the limit or its size cannot be verified")
+var ErrPayloadSize = errors.New(
+	"torrent payload exceeds the limit or its size cannot be verified",
+)
 
 // verifyPayload replaces a magnet with the inspected bytes. Passing the magnet
 // on would allow the client to resolve different metadata after the check.
-func verifyPayload(ctx context.Context, client Client, src *TorrentSource, limit int64) (int64, error) {
+func verifyPayload(
+	ctx context.Context,
+	client Client,
+	src *TorrentSource,
+	limit int64,
+) (int64, error) {
 	if src.Magnet != "" {
 		fetcher, ok := client.(MagnetMetadataFetcher)
 		if !ok {
@@ -33,7 +40,8 @@ func verifyPayload(ctx context.Context, client Client, src *TorrentSource, limit
 		return 0, ErrPayloadSize
 	}
 	info, err := mi.UnmarshalInfo()
-	if err != nil || info.MetaVersion < 0 || info.MetaVersion > 2 || (len(info.Files) > 0 && info.Length != 0) {
+	if err != nil || info.MetaVersion < 0 || info.MetaVersion > 2 ||
+		(len(info.Files) > 0 && info.Length != 0) {
 		return 0, ErrPayloadSize
 	}
 	// A hybrid can be opened by either kind of client. Check both lists,

@@ -12,7 +12,7 @@ import (
 )
 
 type mcpTitleInput struct {
-	Query string `json:"query" jsonschema:"Movie title to look up on TMDB"`
+	Query string `json:"query"          jsonschema:"Movie title to look up on TMDB"`
 	Year  uint16 `json:"year,omitempty" jsonschema:"Optional release year"`
 }
 
@@ -34,11 +34,15 @@ func (s *Server) registerMCPMovies(server *mcp.Server) {
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpTitleInput) (*mcp.CallToolResult, any, error) {
 		query := strings.TrimSpace(input.Query)
 		if query == "" || len(query) > 512 || input.Year > 9999 {
-			return nil, nil, errors.New("provide a movie title up to 512 bytes and optionally a release year")
+			return nil, nil, errors.New(
+				"provide a movie title up to 512 bytes and optionally a release year",
+			)
 		}
 		results, err := s.metadata.SearchMovie(ctx, query, input.Year)
 		if err != nil {
-			return nil, nil, errors.New("movie search failed, check TMDB configuration")
+			return nil, nil, errors.New(
+				"movie search failed, check TMDB configuration",
+			)
 		}
 		results = results[:min(len(results), 15)]
 		ids := make([]uint32, len(results))
@@ -59,8 +63,11 @@ func (s *Server) registerMCPMovies(server *mcp.Server) {
 				continue
 			}
 			item := mcpTitle{
-				TMDBMovieResult: TMDBMovieResult{Title: r.Title, OriginalTitle: r.OriginalTitle, Year: r.Year, TmdbId: r.TMDBID},
-				MovieID:         library[r.TMDBID],
+				Title:         r.Title,
+				OriginalTitle: r.OriginalTitle,
+				Year:          r.Year,
+				TmdbId:        r.TMDBID,
+				MovieID:       library[r.TMDBID],
 			}
 			if item.MovieID != 0 {
 				item.AlreadyAdded = new(true)
@@ -80,7 +87,9 @@ func (s *Server) registerMCPMovies(server *mcp.Server) {
 		Description: "After the user approves a title, register it with monitoring off. Use the returned movie_id to search releases. Download requires a separate choice.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpRegisterInput) (*mcp.CallToolResult, any, error) {
 		if !input.Confirm {
-			return nil, nil, errors.New("confirm adding this movie to the library first")
+			return nil, nil, errors.New(
+				"confirm adding this movie to the library first",
+			)
 		}
 		id := input.TMDBID
 		if id == 0 {
@@ -94,11 +103,22 @@ func (s *Server) registerMCPMovies(server *mcp.Server) {
 			}
 		}
 		if errors.Is(err, moviesvc.ErrNoQualityProfile) {
-			return nil, nil, errors.New("configure a default movie quality profile first")
+			return nil, nil, errors.New(
+				"configure a default movie quality profile first",
+			)
 		}
 		if err != nil || m == nil {
 			return nil, nil, errors.New("could not register the movie, search again")
 		}
-		return mcpMediaResult(map[string]any{"id": m.ID, "movie_id": m.ID, "title": m.Title, "tmdb_id": m.TmdbID, "year": m.Year, "monitored": m.Monitored})
+		return mcpMediaResult(
+			map[string]any{
+				"id":        m.ID,
+				"movie_id":  m.ID,
+				"title":     m.Title,
+				"tmdb_id":   m.TmdbID,
+				"year":      m.Year,
+				"monitored": m.Monitored,
+			},
+		)
 	})
 }

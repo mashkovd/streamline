@@ -13,28 +13,37 @@ import (
 
 var _ = Describe("Prowlarr Client", Label("unit", "indexers"), func() {
 	Describe("Search", func() {
-		It("includes Other only for interactive movie requests", Label("media-mcp"), func(ctx SpecContext) {
-			categories := make(chan []string, 1)
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				categories <- r.URL.Query()["categories"]
-				_, _ = w.Write([]byte("[]"))
-			}))
-			defer srv.Close()
-			client := NewProwlarr(srv.URL, "test")
-			for _, tt := range []struct {
-				ctx  context.Context
-				kind MediaKind
-				want []string
-			}{
-				{ctx, KindMovie, []string{"2000"}},
-				{WithUncategorizedMovies(ctx), KindMovie, []string{"2000", "8000"}},
-				{WithUncategorizedMovies(ctx), KindTV, []string{"5000"}},
-			} {
-				_, err := client.Search(tt.ctx, SearchParams{Kind: tt.kind, Query: "Example"})
-				Expect(err).NotTo(HaveOccurred())
-				Expect(<-categories).To(Equal(tt.want))
-			}
-		})
+		It(
+			"includes Other only for interactive movie requests",
+			Label("media-mcp"),
+			func(ctx SpecContext) {
+				categories := make(chan []string, 1)
+				srv := httptest.NewServer(
+					http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						categories <- r.URL.Query()["categories"]
+						_, _ = w.Write([]byte("[]"))
+					}),
+				)
+				defer srv.Close()
+				client := NewProwlarr(srv.URL, "test")
+				for _, tt := range []struct {
+					ctx  context.Context
+					kind MediaKind
+					want []string
+				}{
+					{ctx, KindMovie, []string{"2000"}},
+					{WithUncategorizedMovies(ctx), KindMovie, []string{"2000", "8000"}},
+					{WithUncategorizedMovies(ctx), KindTV, []string{"5000"}},
+				} {
+					_, err := client.Search(
+						tt.ctx,
+						SearchParams{Kind: tt.kind, Query: "Example"},
+					)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(<-categories).To(Equal(tt.want))
+				}
+			},
+		)
 		It(
 			"sends the api key header + torrents-only filter and maps releases",
 			func() {

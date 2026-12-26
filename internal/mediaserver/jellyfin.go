@@ -282,7 +282,12 @@ func providerIDEquals(ids map[string]string, provider string, want uint64) bool 
 
 // MovieReady requires an exact provider match and a playable source for a
 // registered file. A title match or a virtual item alone cannot prove readiness.
-func (j *Jellyfin) MovieReady(ctx context.Context, tmdbID uint32, paths []string, mappings []config.MediaServerPathMapping) (bool, error) {
+func (j *Jellyfin) MovieReady(
+	ctx context.Context,
+	tmdbID uint32,
+	paths []string,
+	mappings []config.MediaServerPathMapping,
+) (bool, error) {
 	if tmdbID == 0 || len(paths) == 0 {
 		return false, nil
 	}
@@ -295,11 +300,14 @@ func (j *Jellyfin) MovieReady(ctx context.Context, tmdbID uint32, paths []string
 		return false, err
 	}
 	for _, item := range items {
-		if item.ID == "" || !providerIDEquals(item.ProviderIds, "tmdb", uint64(tmdbID)) {
+		if item.ID == "" ||
+			!providerIDEquals(item.ProviderIds, "tmdb", uint64(tmdbID)) {
 			continue
 		}
 		for _, src := range item.MediaSources {
-			if src.ID == "" || src.Path == "" || !(src.SupportsDirectPlay || src.SupportsDirectStream || src.SupportsTranscoding) {
+			if src.ID == "" || src.Path == "" ||
+				!src.SupportsDirectPlay && !src.SupportsDirectStream &&
+					!src.SupportsTranscoding {
 				continue
 			}
 			for _, path := range paths {
