@@ -154,6 +154,28 @@ func (_c *TVShowCreate) SetTvdbID(v uint32) *TVShowCreate {
 	return _c
 }
 
+// SetNillableTvdbID sets the "tvdb_id" field if the given value is not nil.
+func (_c *TVShowCreate) SetNillableTvdbID(v *uint32) *TVShowCreate {
+	if v != nil {
+		_c.SetTvdbID(*v)
+	}
+	return _c
+}
+
+// SetTmdbTvID sets the "tmdb_tv_id" field.
+func (_c *TVShowCreate) SetTmdbTvID(v uint32) *TVShowCreate {
+	_c.mutation.SetTmdbTvID(v)
+	return _c
+}
+
+// SetNillableTmdbTvID sets the "tmdb_tv_id" field if the given value is not nil.
+func (_c *TVShowCreate) SetNillableTmdbTvID(v *uint32) *TVShowCreate {
+	if v != nil {
+		_c.SetTmdbTvID(*v)
+	}
+	return _c
+}
+
 // SetImdbID sets the "imdb_id" field.
 func (_c *TVShowCreate) SetImdbID(v string) *TVShowCreate {
 	_c.mutation.SetImdbID(v)
@@ -461,9 +483,6 @@ func (_c *TVShowCreate) check() error {
 	if _, ok := _c.mutation.Monitored(); !ok {
 		return &ValidationError{Name: "monitored", err: errors.New(`ent: missing required field "TVShow.monitored"`)}
 	}
-	if _, ok := _c.mutation.TvdbID(); !ok {
-		return &ValidationError{Name: "tvdb_id", err: errors.New(`ent: missing required field "TVShow.tvdb_id"`)}
-	}
 	return nil
 }
 
@@ -539,6 +558,10 @@ func (_c *TVShowCreate) createSpec() (*TVShow, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.TvdbID(); ok {
 		_spec.SetField(tvshow.FieldTvdbID, field.TypeUint32, value)
 		_node.TvdbID = value
+	}
+	if value, ok := _c.mutation.TmdbTvID(); ok {
+		_spec.SetField(tvshow.FieldTmdbTvID, field.TypeUint32, value)
+		_node.TmdbTvID = value
 	}
 	if value, ok := _c.mutation.ImdbID(); ok {
 		_spec.SetField(tvshow.FieldImdbID, field.TypeString, value)

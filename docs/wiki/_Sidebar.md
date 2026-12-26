@@ -26,6 +26,7 @@
 - [Quality Profiles and Custom Formats](Quality-Profiles-and-Custom-Formats)
 - [Scheduled Jobs](Scheduled-Jobs)
 - [REST API](REST-API)
+- [Media MCP](Media-MCP)
 - [Writing an extension](Writing-an-extension)
 - [Observability and Logging](Observability-and-Logging)
 - [GitOps and Kubernetes](GitOps-and-Kubernetes)

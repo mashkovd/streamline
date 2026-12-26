@@ -47192,6 +47192,8 @@ type TVShowMutation struct {
 	monitored               *bool
 	tvdb_id                 *uint32
 	addtvdb_id              *int32
+	tmdb_tv_id              *uint32
+	addtmdb_tv_id           *int32
 	imdb_id                 *string
 	poster_path             *string
 	network                 *string
@@ -47798,10 +47800,94 @@ func (m *TVShowMutation) AddedTvdbID() (r int32, exists bool) {
 	return *v, true
 }
 
+// ClearTvdbID clears the value of the "tvdb_id" field.
+func (m *TVShowMutation) ClearTvdbID() {
+	m.tvdb_id = nil
+	m.addtvdb_id = nil
+	m.clearedFields[tvshow.FieldTvdbID] = struct{}{}
+}
+
+// TvdbIDCleared returns if the "tvdb_id" field was cleared in this mutation.
+func (m *TVShowMutation) TvdbIDCleared() bool {
+	_, ok := m.clearedFields[tvshow.FieldTvdbID]
+	return ok
+}
+
 // ResetTvdbID resets all changes to the "tvdb_id" field.
 func (m *TVShowMutation) ResetTvdbID() {
 	m.tvdb_id = nil
 	m.addtvdb_id = nil
+	delete(m.clearedFields, tvshow.FieldTvdbID)
+}
+
+// SetTmdbTvID sets the "tmdb_tv_id" field.
+func (m *TVShowMutation) SetTmdbTvID(u uint32) {
+	m.tmdb_tv_id = &u
+	m.addtmdb_tv_id = nil
+}
+
+// TmdbTvID returns the value of the "tmdb_tv_id" field in the mutation.
+func (m *TVShowMutation) TmdbTvID() (r uint32, exists bool) {
+	v := m.tmdb_tv_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldTmdbTvID returns the old "tmdb_tv_id" field's value of the TVShow entity.
+// If the TVShow object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *TVShowMutation) OldTmdbTvID(ctx context.Context) (v uint32, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldTmdbTvID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldTmdbTvID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldTmdbTvID: %w", err)
+	}
+	return oldValue.TmdbTvID, nil
+}
+
+// AddTmdbTvID adds u to the "tmdb_tv_id" field.
+func (m *TVShowMutation) AddTmdbTvID(u int32) {
+	if m.addtmdb_tv_id != nil {
+		*m.addtmdb_tv_id += u
+	} else {
+		m.addtmdb_tv_id = &u
+	}
+}
+
+// AddedTmdbTvID returns the value that was added to the "tmdb_tv_id" field in this mutation.
+func (m *TVShowMutation) AddedTmdbTvID() (r int32, exists bool) {
+	v := m.addtmdb_tv_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ClearTmdbTvID clears the value of the "tmdb_tv_id" field.
+func (m *TVShowMutation) ClearTmdbTvID() {
+	m.tmdb_tv_id = nil
+	m.addtmdb_tv_id = nil
+	m.clearedFields[tvshow.FieldTmdbTvID] = struct{}{}
+}
+
+// TmdbTvIDCleared returns if the "tmdb_tv_id" field was cleared in this mutation.
+func (m *TVShowMutation) TmdbTvIDCleared() bool {
+	_, ok := m.clearedFields[tvshow.FieldTmdbTvID]
+	return ok
+}
+
+// ResetTmdbTvID resets all changes to the "tmdb_tv_id" field.
+func (m *TVShowMutation) ResetTmdbTvID() {
+	m.tmdb_tv_id = nil
+	m.addtmdb_tv_id = nil
+	delete(m.clearedFields, tvshow.FieldTmdbTvID)
 }
 
 // SetImdbID sets the "imdb_id" field.
@@ -48667,7 +48753,7 @@ func (m *TVShowMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *TVShowMutation) Fields() []string {
-	fields := make([]string, 0, 22)
+	fields := make([]string, 0, 23)
 	if m.create_time != nil {
 		fields = append(fields, tvshow.FieldCreateTime)
 	}
@@ -48700,6 +48786,9 @@ func (m *TVShowMutation) Fields() []string {
 	}
 	if m.tvdb_id != nil {
 		fields = append(fields, tvshow.FieldTvdbID)
+	}
+	if m.tmdb_tv_id != nil {
+		fields = append(fields, tvshow.FieldTmdbTvID)
 	}
 	if m.imdb_id != nil {
 		fields = append(fields, tvshow.FieldImdbID)
@@ -48764,6 +48853,8 @@ func (m *TVShowMutation) Field(name string) (ent.Value, bool) {
 		return m.Monitored()
 	case tvshow.FieldTvdbID:
 		return m.TvdbID()
+	case tvshow.FieldTmdbTvID:
+		return m.TmdbTvID()
 	case tvshow.FieldImdbID:
 		return m.ImdbID()
 	case tvshow.FieldPosterPath:
@@ -48817,6 +48908,8 @@ func (m *TVShowMutation) OldField(ctx context.Context, name string) (ent.Value, 
 		return m.OldMonitored(ctx)
 	case tvshow.FieldTvdbID:
 		return m.OldTvdbID(ctx)
+	case tvshow.FieldTmdbTvID:
+		return m.OldTmdbTvID(ctx)
 	case tvshow.FieldImdbID:
 		return m.OldImdbID(ctx)
 	case tvshow.FieldPosterPath:
@@ -48925,6 +49018,13 @@ func (m *TVShowMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetTvdbID(v)
 		return nil
+	case tvshow.FieldTmdbTvID:
+		v, ok := value.(uint32)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetTmdbTvID(v)
+		return nil
 	case tvshow.FieldImdbID:
 		v, ok := value.(string)
 		if !ok {
@@ -49016,6 +49116,9 @@ func (m *TVShowMutation) AddedFields() []string {
 	if m.addtvdb_id != nil {
 		fields = append(fields, tvshow.FieldTvdbID)
 	}
+	if m.addtmdb_tv_id != nil {
+		fields = append(fields, tvshow.FieldTmdbTvID)
+	}
 	if m.addruntime != nil {
 		fields = append(fields, tvshow.FieldRuntime)
 	}
@@ -49034,6 +49137,8 @@ func (m *TVShowMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedYear()
 	case tvshow.FieldTvdbID:
 		return m.AddedTvdbID()
+	case tvshow.FieldTmdbTvID:
+		return m.AddedTmdbTvID()
 	case tvshow.FieldRuntime:
 		return m.AddedRuntime()
 	case tvshow.FieldRating:
@@ -49060,6 +49165,13 @@ func (m *TVShowMutation) AddField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.AddTvdbID(v)
+		return nil
+	case tvshow.FieldTmdbTvID:
+		v, ok := value.(int32)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddTmdbTvID(v)
 		return nil
 	case tvshow.FieldRuntime:
 		v, ok := value.(int16)
@@ -49091,6 +49203,12 @@ func (m *TVShowMutation) ClearedFields() []string {
 	}
 	if m.FieldCleared(tvshow.FieldOverview) {
 		fields = append(fields, tvshow.FieldOverview)
+	}
+	if m.FieldCleared(tvshow.FieldTvdbID) {
+		fields = append(fields, tvshow.FieldTvdbID)
+	}
+	if m.FieldCleared(tvshow.FieldTmdbTvID) {
+		fields = append(fields, tvshow.FieldTmdbTvID)
 	}
 	if m.FieldCleared(tvshow.FieldImdbID) {
 		fields = append(fields, tvshow.FieldImdbID)
@@ -49147,6 +49265,12 @@ func (m *TVShowMutation) ClearField(name string) error {
 		return nil
 	case tvshow.FieldOverview:
 		m.ClearOverview()
+		return nil
+	case tvshow.FieldTvdbID:
+		m.ClearTvdbID()
+		return nil
+	case tvshow.FieldTmdbTvID:
+		m.ClearTmdbTvID()
 		return nil
 	case tvshow.FieldImdbID:
 		m.ClearImdbID()
@@ -49221,6 +49345,9 @@ func (m *TVShowMutation) ResetField(name string) error {
 		return nil
 	case tvshow.FieldTvdbID:
 		m.ResetTvdbID()
+		return nil
+	case tvshow.FieldTmdbTvID:
+		m.ResetTmdbTvID()
 		return nil
 	case tvshow.FieldImdbID:
 		m.ResetImdbID()

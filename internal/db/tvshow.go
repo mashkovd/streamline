@@ -57,11 +57,14 @@ type SeasonSeed struct {
 }
 
 type CreateTVShowParams struct {
+	RecordSource   func(*ent.TVShow) error
+	Unmonitored    bool
 	Title          string
 	OriginalTitle  string
 	Year           uint16
 	Overview       string
 	TvdbID         uint32
+	TmdbTvID       uint32
 	IMDbID         string
 	SeriesStatus   string
 	Type           string
@@ -379,12 +382,12 @@ func (db *DB) CreateTVShow(
 	if err != nil {
 		return nil, err
 	}
-	show, err := tx.TVShow.Create().
+	create := tx.TVShow.Create().
+		SetMonitored(!p.Unmonitored).
 		SetTitle(p.Title).
 		SetOriginalTitle(p.OriginalTitle).
 		SetYear(p.Year).
 		SetOverview(p.Overview).
-		SetTvdbID(p.TvdbID).
 		SetImdbID(p.IMDbID).
 		SetSeriesStatus(tvshow.SeriesStatus(orDefault(p.SeriesStatus, "continuing"))).
 		SetType(tvshow.Type(orDefault(p.Type, "standard"))).
@@ -397,8 +400,14 @@ func (db *DB) CreateTVShow(
 		SetCertification(p.Certification).
 		SetPosterPath(p.PosterPath).
 		SetQualityProfile(p.QualityProfile).
-		SetNillableFirstAired(p.FirstAired).
-		Save(ctx)
+		SetNillableFirstAired(p.FirstAired)
+	if p.TmdbTvID != 0 {
+		create.SetTmdbTvID(p.TmdbTvID)
+	}
+	if p.TvdbID != 0 || p.TmdbTvID == 0 {
+		create.SetTvdbID(p.TvdbID)
+	}
+	show, err := create.Save(ctx)
 	if err != nil {
 		tx.Rollback()
 		return nil, err
@@ -442,6 +451,12 @@ func (db *DB) CreateTVShow(
 		tx.Rollback()
 		return nil, err
 	}
+	if p.RecordSource != nil {
+		if err := p.RecordSource(show); err != nil {
+			tx.Rollback()
+			return nil, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -461,6 +476,17 @@ func (db *DB) FindTVShowByID(ctx context.Context, id uint32) (*ent.TVShow, error
 				})
 		}).
 		Only(ctx)
+}
+
+func (db *DB) FindTVShowByTMDBTVID(
+	ctx context.Context,
+	id uint32,
+) (*ent.TVShow, error) {
+	row, err := db.client.TVShow.Query().Where(tvshow.TmdbTvIDEQ(id)).Only(ctx)
+	if ent.IsNotFound(err) {
+		return nil, nil
+	}
+	return row, err
 }
 
 func (db *DB) FindTVShowByTVDBID(
@@ -566,7 +592,10 @@ func (db *DB) SetTVShowRefreshedAt(
 // tree still describes the old show until the caller reconciles it, so this is
 // never useful on its own — see tvshow.Service.Reidentify.
 func (db *DB) SetTVShowTVDBID(ctx context.Context, id, tvdbID uint32) error {
-	return db.client.TVShow.UpdateOneID(id).SetTvdbID(tvdbID).Exec(ctx)
+	return db.client.TVShow.UpdateOneID(id).
+		ClearTmdbTvID().
+		SetTvdbID(tvdbID).
+		Exec(ctx)
 }
 
 // DetachEpisodeMediaFiles clears the episode edge on every media file under

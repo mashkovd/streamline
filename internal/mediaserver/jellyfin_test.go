@@ -2,14 +2,54 @@ package mediaserver
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 
+	"github.com/datahearth/streamline/internal/config"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
 
 var _ = Describe("Jellyfin Client", Label("unit", "mediaserver"), func() {
+	It(
+		"requires an exact provider ID, mapped file and playback support",
+		Label("media-mcp"),
+		func(ctx SpecContext) {
+			ts := httptest.NewServer(
+				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					defer GinkgoRecover()
+					Expect(
+						r.URL.Query().Get("Fields"),
+					).To(ContainSubstring("MediaSources"))
+					_, _ = io.WriteString(w, `{"Items":[
+				{"Id":"wrong","ProviderIds":{"Tmdb":"2"},"MediaSources":[{"Id":"a","Path":"/data/wrong.mkv","SupportsDirectPlay":true}]},
+				{"Id":"virtual","ProviderIds":{"Tmdb":"1"},"MediaSources":[{"Id":"b","Path":"/data/virtual.mkv"}]},
+				{"Id":"match","ProviderIds":{"Tmdb":"1"},"MediaSources":[{"Id":"c","Path":"/data/ok.mkv","SupportsDirectStream":true}]}
+			]}`)
+				}),
+			)
+			defer ts.Close()
+			j := NewJellyfin(ts.URL, "test")
+			maps := []config.MediaServerPathMapping{{From: "/local", To: "/data"}}
+			ready, err := j.MovieReady(
+				ctx,
+				1,
+				[]string{
+					"/local/wrong.mkv",
+					"/local/virtual.mkv",
+					"/local/missing.mkv",
+				},
+				maps,
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ready).To(BeFalse())
+			ready, err = j.MovieReady(ctx, 1, []string{"/local/ok.mkv"}, maps)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ready).To(BeTrue())
+		},
+	)
+
 	Describe("RefreshLibrary", func() {
 		It("triggers library refresh on 204", func() {
 			var refreshCalled bool

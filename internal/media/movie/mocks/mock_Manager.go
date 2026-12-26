@@ -130,6 +130,74 @@ func (_c *MockManager_Add_Call) RunAndReturn(run func(ctx context.Context, tmdbI
 	return _c
 }
 
+// AddUnmonitored provides a mock function for the type MockManager
+func (_mock *MockManager) AddUnmonitored(ctx context.Context, tmdbID uint32) (*ent.Movie, error) {
+	ret := _mock.Called(ctx, tmdbID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for AddUnmonitored")
+	}
+
+	var r0 *ent.Movie
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, uint32) (*ent.Movie, error)); ok {
+		return returnFunc(ctx, tmdbID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, uint32) *ent.Movie); ok {
+		r0 = returnFunc(ctx, tmdbID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*ent.Movie)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, uint32) error); ok {
+		r1 = returnFunc(ctx, tmdbID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockManager_AddUnmonitored_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'AddUnmonitored'
+type MockManager_AddUnmonitored_Call struct {
+	*mock.Call
+}
+
+// AddUnmonitored is a helper method to define mock.On call
+//   - ctx context.Context
+//   - tmdbID uint32
+func (_e *MockManager_Expecter) AddUnmonitored(ctx any, tmdbID any) *MockManager_AddUnmonitored_Call {
+	return &MockManager_AddUnmonitored_Call{Call: _e.mock.On("AddUnmonitored", ctx, tmdbID)}
+}
+
+func (_c *MockManager_AddUnmonitored_Call) Run(run func(ctx context.Context, tmdbID uint32)) *MockManager_AddUnmonitored_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 uint32
+		if args[1] != nil {
+			arg1 = args[1].(uint32)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *MockManager_AddUnmonitored_Call) Return(movie *ent.Movie, err error) *MockManager_AddUnmonitored_Call {
+	_c.Call.Return(movie, err)
+	return _c
+}
+
+func (_c *MockManager_AddUnmonitored_Call) RunAndReturn(run func(ctx context.Context, tmdbID uint32) (*ent.Movie, error)) *MockManager_AddUnmonitored_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // AnnotateTMDBResults provides a mock function for the type MockManager
 func (_mock *MockManager) AnnotateTMDBResults(ctx context.Context, results []metadata.MovieResult) ([]movie.AnnotatedTMDBResult, error) {
 	ret := _mock.Called(ctx, results)

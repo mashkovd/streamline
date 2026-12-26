@@ -1,0 +1,322 @@
+{
+  "ttlMs": 0,
+  "cacheScope": "public",
+  "tools": [
+    {
+      "description": "After the user approves a title, register it with monitoring off. Use the returned movie_id to search releases. Download requires a separate choice.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tmdb_id": {
+            "type": "integer",
+            "description": "TMDB ID of the movie selected by the user",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "confirm": {
+            "type": "boolean",
+            "description": "True only after explicit approval to add this movie to the library"
+          }
+        },
+        "required": [
+          "tmdb_id",
+          "confirm"
+        ],
+        "additionalProperties": false
+      },
+      "name": "add_movie_to_library"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Register a TV series after explicit approval using exactly one ID from search: tvdb_id when present, otherwise tmdb_tv_id. New series are unmonitored. No download.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "confirm": {
+            "type": "boolean"
+          },
+          "tmdb_tv_id": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "tvdb_id": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "confirm"
+        ],
+        "type": "object"
+      },
+      "name": "add_series_to_library"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Pause or resume one download by ID from download_queue.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Queue entry ID",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "action": {
+            "type": "string",
+            "description": "Either pause or resume"
+          }
+        },
+        "required": [
+          "id",
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "name": "control_download"
+    },
+    {
+      "annotations": {
+        "idempotentHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Get the active download queue with item IDs, status, progress, download speed and ETA.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false
+      },
+      "name": "download_queue"
+    },
+    {
+      "annotations": {
+        "idempotentHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Look up a download_id even after it leaves the active queue. For imported movies, check whether Jellyfin can play a library file.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "download_id": {
+            "type": "integer",
+            "description": "Download ID returned by start_movie_download or item ID from download_queue",
+            "minimum": 0,
+            "maximum": 4294967295
+          }
+        },
+        "required": [
+          "download_id"
+        ],
+        "additionalProperties": false
+      },
+      "name": "download_status"
+    },
+    {
+      "annotations": {
+        "idempotentHint": false,
+        "readOnlyHint": true
+      },
+      "description": "List seasons by tmdb_tv_id. Supply season to list episodes, 40 per page. Increase offset by 40 for the next page.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "offset": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "season": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tmdb_tv_id": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tmdb_tv_id"
+        ],
+        "type": "object"
+      },
+      "name": "get_series_details"
+    },
+    {
+      "_meta": {
+        "ui": {
+          "resourceUri": "ui://streamline/release-picker.html"
+        }
+      },
+      "annotations": {
+        "idempotentHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Find eligible releases for a movie already in Streamline. Show the options and let the user choose before starting a download.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "movie_id": {
+            "type": "integer",
+            "description": "Streamline library movie ID",
+            "minimum": 0,
+            "maximum": 4294967295
+          }
+        },
+        "required": [
+          "movie_id"
+        ],
+        "additionalProperties": false
+      },
+      "name": "search_movie_releases"
+    },
+    {
+      "annotations": {
+        "idempotentHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Find movies by title and optional year. Use movie_id for search_movie_releases. For a new title ask the user before calling add_movie_to_library with tmdb_id.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Movie title to look up on TMDB"
+          },
+          "year": {
+            "type": "integer",
+            "description": "Optional release year",
+            "minimum": 0,
+            "maximum": 65535
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false
+      },
+      "name": "search_movie_titles"
+    },
+    {
+      "annotations": {
+        "idempotentHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Find releases for a library series_id and season. Specify a positive episode for one episode or omit it for a season pack. Ask the user to select one release.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "episode": {
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "season": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "series_id": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "series_id",
+          "season"
+        ],
+        "type": "object"
+      },
+      "name": "search_series_releases"
+    },
+    {
+      "annotations": {
+        "idempotentHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Search TV series by title and optional year. Use tmdb_tv_id for details, tvdb_id for registration if present or tmdb_tv_id otherwise and series_id for releases.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "year": {
+            "maximum": 9999,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "search_series_titles"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Start the release the user explicitly selected. Pass its choice ID and confirm=true after selection.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "choice_id": {
+            "type": "string",
+            "description": "ID of the release selected from search_movie_releases"
+          },
+          "confirm": {
+            "type": "boolean",
+            "description": "True only after the user has explicitly selected this release"
+          }
+        },
+        "required": [
+          "choice_id",
+          "confirm"
+        ],
+        "additionalProperties": false
+      },
+      "name": "start_movie_download"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Start the exact TV release selected from search_series_releases. Require explicit approval and confirm=true.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "choice_id": {
+            "type": "string"
+          },
+          "confirm": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "choice_id",
+          "confirm"
+        ],
+        "type": "object"
+      },
+      "name": "start_series_download"
+    }
+  ]
+}

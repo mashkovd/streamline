@@ -62,6 +62,10 @@ var _ = BeforeSuite(func() {
 		// free-space spec refuses a grab on it, against the free space its
 		// fake client reports.
 		"download": map[string]any{"space_reserve_gb": 10},
+		"server": map[string]any{
+			"media_mcp_enabled": true,
+			"media_mcp_writes":  true,
+		},
 	})
 	bootstrapIdentities()
 })

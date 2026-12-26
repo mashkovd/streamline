@@ -40,6 +40,8 @@ type TVShow struct {
 	Monitored bool `json:"monitored,omitempty"`
 	// TvdbID holds the value of the "tvdb_id" field.
 	TvdbID uint32 `json:"tvdb_id,omitempty"`
+	// TmdbTvID holds the value of the "tmdb_tv_id" field.
+	TmdbTvID uint32 `json:"tmdb_tv_id,omitempty"`
 	// ImdbID holds the value of the "imdb_id" field.
 	ImdbID string `json:"imdb_id,omitempty"`
 	// PosterPath holds the value of the "poster_path" field.
@@ -130,7 +132,7 @@ func (*TVShow) scanValues(columns []string) ([]any, error) {
 			values[i] = new(sql.NullBool)
 		case tvshow.FieldRating:
 			values[i] = new(sql.NullFloat64)
-		case tvshow.FieldID, tvshow.FieldYear, tvshow.FieldTvdbID, tvshow.FieldRuntime:
+		case tvshow.FieldID, tvshow.FieldYear, tvshow.FieldTvdbID, tvshow.FieldTmdbTvID, tvshow.FieldRuntime:
 			values[i] = new(sql.NullInt64)
 		case tvshow.FieldTitle, tvshow.FieldOriginalTitle, tvshow.FieldOverview, tvshow.FieldSeriesStatus, tvshow.FieldType, tvshow.FieldImdbID, tvshow.FieldPosterPath, tvshow.FieldNetwork, tvshow.FieldCertification, tvshow.FieldCreator, tvshow.FieldQualityProfile:
 			values[i] = new(sql.NullString)
@@ -223,6 +225,12 @@ func (_m *TVShow) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field tvdb_id", values[i])
 			} else if value.Valid {
 				_m.TvdbID = uint32(value.Int64)
+			}
+		case tvshow.FieldTmdbTvID:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field tmdb_tv_id", values[i])
+			} else if value.Valid {
+				_m.TmdbTvID = uint32(value.Int64)
 			}
 		case tvshow.FieldImdbID:
 			if value, ok := values[i].(*sql.NullString); !ok {
@@ -385,6 +393,9 @@ func (_m *TVShow) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("tvdb_id=")
 	builder.WriteString(fmt.Sprintf("%v", _m.TvdbID))
+	builder.WriteString(", ")
+	builder.WriteString("tmdb_tv_id=")
+	builder.WriteString(fmt.Sprintf("%v", _m.TmdbTvID))
 	builder.WriteString(", ")
 	builder.WriteString("imdb_id=")
 	builder.WriteString(_m.ImdbID)

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Choose a release</title>
+<style>
+:root { color-scheme: light dark; font: 15px system-ui, sans-serif; }
+body { margin: 0; padding: 12px; }
+h1 { font-size: 1.15rem; margin: 0 0 8px; }
+ul { list-style: none; padding: 0; margin: 0; }
+li { border-block-start: 1px solid GrayText; padding: 8px 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+small { display: block; margin-top: 3px; }
+button { min-height: 36px; padding: 4px 10px; }
+</style>
+</head>
+<body>
+<h1>Choose a release</h1>
+<p id="status" role="status">Waiting for search results…</p>
+<ul id="releases" aria-label="Release choices"></ul>
+<script>
+const releaseList = document.querySelector("#releases");
+const status = document.querySelector("#status");
+let requestID = 0;
+let hostOrigin = null;
+let pendingDownload = null;
+
+function send(method, params, id) {
+  const message = {jsonrpc: "2.0", method, params};
+  if (id !== undefined) message.id = id;
+  window.parent.postMessage(message, hostOrigin && hostOrigin !== "null" ? hostOrigin : "*");
+}
+
+function setButtonsDisabled(disabled) {
+  for (const button of releaseList.querySelectorAll("button")) button.disabled = disabled;
+}
+
+function render(releases) {
+  releaseList.replaceChildren();
+  status.textContent = releases.length ? "" : "No eligible releases found.";
+  for (const release of releases) {
+    const row = document.createElement("li");
+    const description = document.createElement("div");
+    const name = document.createElement("strong");
+    const details = document.createElement("small");
+    const button = document.createElement("button");
+    name.textContent = release.title;
+    details.textContent = [release.resolution, (release.size_bytes / 1e9).toFixed(2) + " GB",
+      release.seeders + " seeds", release.indexer].filter(Boolean).join(" · ");
+    button.type = "button";
+    button.textContent = "Download";
+    button.setAttribute("aria-label", "Download " + release.title);
+    button.addEventListener("click", () => {
+      if (pendingDownload !== null) return;
+      setButtonsDisabled(true);
+      status.textContent = "Starting download…";
+      pendingDownload = ++requestID;
+      send("tools/call", {name: "start_movie_download",
+        arguments: {choice_id: release.id, confirm: true}}, pendingDownload);
+    });
+    description.append(name, details);
+    row.append(description, button);
+    releaseList.append(row);
+  }
+}
+
+const initializeID = ++requestID;
+window.addEventListener("message", (event) => {
+  if (event.source !== window.parent || (hostOrigin !== null && event.origin !== hostOrigin)) return;
+  const message = event.data;
+  if (message?.jsonrpc !== "2.0") return;
+  if (message.id === initializeID && message.result && hostOrigin === null) {
+    hostOrigin = event.origin;
+    send("ui/notifications/initialized", {});
+  } else if (hostOrigin !== null && message.method === "ui/notifications/tool-result") {
+    const releases = message.params?.structuredContent?.releases;
+    if (Array.isArray(releases)) render(releases);
+  } else if (pendingDownload !== null && message.id === pendingDownload) {
+    pendingDownload = null;
+    if (message.error || message.result?.isError) {
+      status.textContent = "The download could not start. Check the queue or search again.";
+      setButtonsDisabled(false);
+      return;
+    }
+    status.textContent = "Download queued.";
+  }
+});
+send("ui/initialize", {
+  protocolVersion: "2026-01-26",
+  appInfo: {name: "Streamline release picker", version: "1.0.0"},
+  appCapabilities: {}
+}, initializeID);
+</script>
+</body>
+</html>

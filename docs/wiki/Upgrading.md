@@ -8,7 +8,7 @@ Migrations only run forward: an older release does not start on a database a new
 
 | Release | What needs your attention |
 | --- | --- |
-| [Unreleased](#unreleased) | Stalled downloads can be replaced on their own, off until you turn it on. Held downloads are checked again on the first start, and those that now pass are imported; `skipped` is gone from the API's `EpisodeStatus` |
+| [Unreleased](#unreleased) | Stalled downloads can be replaced on their own, off until you turn it on. Held downloads are checked again on the first start, and those that now pass are imported; `skipped` is gone from the API's `EpisodeStatus`; the media MCP endpoint only reads until `server.media_mcp_writes` is on |
 | [4.0.0](#400) | OPDS and Subsonic are extensions to add back at new addresses, music and book roots default to `/media`, an empty or short session secret stops the start |
 | [3.1.0](#310) | `log.app.enabled: false` no longer stops traces and metrics |
 | [3.0.0](#300) | `auth.oidc_default_role` renamed, imports verified against the release, score-ranked selection with a hard resolution ceiling, `imdb_id` gone from the API |
@@ -44,6 +44,18 @@ A new install starts with `6h` where Streamline writes the config file once: `st
 Downloads already in progress when you upgrade are never replaced on their own, only with the new **Replace** button. See [Stalled downloads](Activity-and-Calendar#stalled-downloads).
 
 Releases you rejected before the upgrade now show in the new **Blocked** tab of Queue & History.
+
+### The media MCP endpoint only reads until you allow more
+
+`server.media_mcp_enabled` used to serve every [media MCP](Media-MCP) tool. It now serves the ones that only read. If you add titles, search for releases, or start, pause or resume downloads over MCP, set the new key and restart:
+
+```yaml
+server:
+  media_mcp_enabled: true
+  media_mcp_writes: true
+```
+
+With it the tool list is exactly what it was. Without it a client that pins the list sees a different one. See [Reading and writing](Media-MCP#reading-and-writing).
 
 ### `skipped` is gone from the API's `EpisodeStatus`
 

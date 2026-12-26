@@ -866,11 +866,11 @@ func init() {
 	// tvshow.DefaultMonitored holds the default value on creation for the monitored field.
 	tvshow.DefaultMonitored = tvshowDescMonitored.Default.(bool)
 	// tvshowDescRuntime is the schema descriptor for runtime field.
-	tvshowDescRuntime := tvshowFields[14].Descriptor()
+	tvshowDescRuntime := tvshowFields[15].Descriptor()
 	// tvshow.DefaultRuntime holds the default value on creation for the runtime field.
 	tvshow.DefaultRuntime = tvshowDescRuntime.Default.(uint16)
 	// tvshowDescRating is the schema descriptor for rating field.
-	tvshowDescRating := tvshowFields[15].Descriptor()
+	tvshowDescRating := tvshowFields[16].Descriptor()
 	// tvshow.DefaultRating holds the default value on creation for the rating field.
 	tvshow.DefaultRating = tvshowDescRating.Default.(float64)
 	titletorrentremovalMixin := schema.TitleTorrentRemoval{}.Mixin()

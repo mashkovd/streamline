@@ -2,6 +2,8 @@
 
 Unified media management platform replacing the *arr stack (Radarr, Sonarr, Lidarr, Readarr) and Seerr. Single self-hosted binary with a slick web UI, REST API for mobile developers, multi-user support with SSO, built-in request system, and automatic media organization. Supports Torznab and Prowlarr indexers, torrent download clients (qBittorrent, Transmission, Deluge, or the built-in engine), and media server notifications (Plex, Jellyfin, Emby). Movies, TV, music and books are all shipped; Usenet and a player are planned (`docs/wiki/Roadmap.md`).
 
+Active proposal: [Media MCP](openspec/changes/add-media-mcp/proposal.md).
+
 ## Stack
 - Go monolith: chi + oapi-codegen (OpenAPI → server) + ent ORM + modernc.org/sqlite (CGO-free)
 - Config: koanf (file + env + flags, STREAMLINE_ prefix)
@@ -34,6 +36,7 @@ Svelte 5 SPA in `web/app/` (TypeScript everywhere), Routify v3 file-routing over
 - `otel.SetErrorHandler` routes SDK export failures into the stderr handler **only** — never the full handler, or a failing log exporter is fed its own error records.
 
 ## HTTP Routes
+- `/api/v1/mcp` — optional Streamable HTTP for account-backed admins (`server.media_mcp_enabled`). **It only reads unless `server.media_mcp_writes` is on**: `mcpReadingTools` (`handler_mcp_access.go`) names the tools served without it, every other one is unlisted and refused, so a new tool counts as writing until it is added there. `ReadOnlyHint` does not decide it. With writes on, the list is pinned byte for byte (`testdata/mcp_tools.golden`). New movie registrations start unmonitored. The embedded picker uses single-use release IDs. GrabLimited verifies the 10 GB cap against the submitted torrent bytes. download_status reads history and checks Jellyfin by TMDB ID and mapped media path. See [Media MCP](docs/wiki/Media-MCP.md).
 - `/health` — pre-auth bare JSON endpoint (NOT in OpenAPI), for k8s probes + load balancers. Registered in `internal/server/server.go`.
 - `/api/docs` — Scalar UI shell (`web.Handler.APIDocs`). `/api/v1/openapi.yaml` — embedded spec. REST API mounted via `restapi.Mount`.
 - SPA fallback: `s.router.NotFound` → `web.Handler.SPAShell`, which writes the embedded `web/app/index.html` for every non-API, non-static path; Routify owns client-side routing incl. its own 404. Static assets served at `/static/*` from `fs.Sub(web.Assets, "static")` (wired in `web.Mount`), text ones gzipped; a file linked with `?v=<hash>` and every SPA chunk under `dist/chunks/` (named after its content) is `immutable`, anything else revalidates by ETag.

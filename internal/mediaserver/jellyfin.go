@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/datahearth/streamline/internal/config"
 	"github.com/datahearth/streamline/internal/otelx"
 )
 
@@ -250,6 +251,13 @@ type jellyfinItemsResponse struct {
 }
 
 type jellyfinItem struct {
+	MediaSources []struct {
+		ID                   string `json:"Id"`
+		Path                 string `json:"Path"`
+		SupportsDirectPlay   bool   `json:"SupportsDirectPlay"`
+		SupportsDirectStream bool   `json:"SupportsDirectStream"`
+		SupportsTranscoding  bool   `json:"SupportsTranscoding"`
+	} `json:"MediaSources"`
 	ID          string            `json:"Id"`
 	Name        string            `json:"Name"`
 	Type        string            `json:"Type"`
@@ -270,6 +278,46 @@ func providerIDEquals(ids map[string]string, provider string, want uint64) bool 
 		}
 	}
 	return false
+}
+
+// MovieReady requires an exact provider match and a playable source for a
+// registered file. A title match or a virtual item alone cannot prove readiness.
+func (j *Jellyfin) MovieReady(
+	ctx context.Context,
+	tmdbID uint32,
+	paths []string,
+	mappings []config.MediaServerPathMapping,
+) (bool, error) {
+	if tmdbID == 0 || len(paths) == 0 {
+		return false, nil
+	}
+	items, err := j.fetchItems(ctx, url.Values{
+		"Recursive": {"true"}, "IncludeItemTypes": {"Movie"},
+		"Fields":              {"ProviderIds,MediaSources"},
+		"AnyProviderIdEquals": {fmt.Sprintf("tmdb.%d", tmdbID)}, "Limit": {"10"},
+	})
+	if err != nil {
+		return false, err
+	}
+	for _, item := range items {
+		if item.ID == "" ||
+			!providerIDEquals(item.ProviderIds, "tmdb", uint64(tmdbID)) {
+			continue
+		}
+		for _, src := range item.MediaSources {
+			if src.ID == "" || src.Path == "" ||
+				!src.SupportsDirectPlay && !src.SupportsDirectStream &&
+					!src.SupportsTranscoding {
+				continue
+			}
+			for _, path := range paths {
+				if mapServerPath(mappings, path) == src.Path {
+					return true, nil
+				}
+			}
+		}
+	}
+	return false, nil
 }
 
 // MovieDeepLink returns a Jellyfin/Emby web URL pointing at the movie's
