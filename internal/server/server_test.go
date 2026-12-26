@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 
+	"github.com/datahearth/streamline/internal/auth"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -27,6 +29,39 @@ var _ = Describe("Server", Label("unit", "server"), func() {
 		srv.Router().ServeHTTP(resp, req)
 		Expect(resp.Code).To(Equal(http.StatusNotFound))
 	})
+
+	DescribeTable("serves the writing MCP tools only when the config allows them",
+		Label("media-mcp"),
+		func(writes bool, writingTool OmegaMatcher) {
+			srv := New(Config{
+				MediaMCPEnabled: true,
+				MediaMCPWrites:  writes,
+				AuthMiddleware: func(next http.Handler) http.Handler {
+					return http.HandlerFunc(
+						func(w http.ResponseWriter, r *http.Request) {
+							next.ServeHTTP(w, r.WithContext(auth.ContextWithClaims(
+								r.Context(),
+								&auth.Claims{Role: "admin", UserID: 1},
+							)))
+						},
+					)
+				},
+			})
+			req := httptest.NewRequest(
+				http.MethodPost, "/api/v1/mcp", strings.NewReader(
+					`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			resp := httptest.NewRecorder()
+			srv.Router().ServeHTTP(resp, req)
+
+			Expect(resp.Code).To(Equal(http.StatusOK), resp.Body.String())
+			Expect(resp.Body.String()).To(ContainSubstring(`"download_queue"`))
+			Expect(resp.Body.String()).To(writingTool)
+		},
+		Entry("off", false, Not(ContainSubstring(`"start_movie_download"`))),
+		Entry("on", true, ContainSubstring(`"start_movie_download"`)),
+	)
 
 	Describe("GET /health", func() {
 		It("should return healthy status without auth", func() {

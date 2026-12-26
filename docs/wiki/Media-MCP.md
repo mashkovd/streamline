@@ -23,6 +23,9 @@ The two release searches count as writing. Each stores the choices it offers, wh
 
 The administrator requirement is the same either way, and so is the full-scope key: a client only ever sends `POST` requests, which a read-only key is refused. `read_only` does not affect either key. It protects the configuration file, which no MCP tool writes.
 
+> [!WARNING]
+> The setting limits this endpoint, not the key. A full-scope administrator key can still change things through the REST API, so do not hand one to a client you do not trust.
+
 A client that pins the tool list has to be set up again after you change `media_mcp_writes`.
 
 > [!NOTE]
@@ -31,7 +34,6 @@ A client that pins the tool list has to be set up again after you change `media_
 ## Choose a movie
 
 Everything past the title search needs `media_mcp_writes`.
-
 
 1. Call `search_movie_titles` with `query` and an optional `year`. TMDB supplies the titles. A result with `movie_id` is already in the library.
 2. For a new title, show the title and year and ask before adding it. Call `add_movie_to_library` with `tmdb_id` and `confirm: true`. It returns the library’s `movie_id`. The new movie starts with monitoring off so scheduled searches cannot choose a release. Adding an existing title preserves its settings.
