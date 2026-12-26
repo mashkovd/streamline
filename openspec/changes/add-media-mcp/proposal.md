@@ -1,6 +1,6 @@
 ## Why
 
-A chat client should be able to show download choices, start the release the user selects and report its status. A native MCP route keeps the search, downloader and importer in one Streamline process on macOS.
+A chat client should be able to show download choices, start the release the user selects and report its status. A native MCP route keeps the search, downloader and importer in one Streamline process.
 
 ## What Changes
 
@@ -21,4 +21,4 @@ None.
 
 ## Impact
 
-The existing REST operations, download manager and importer remain the source of truth. The deployed media server continues to provide playback.
+The existing REST operations, download manager and importer remain the source of truth. The media server continues to provide playback.
