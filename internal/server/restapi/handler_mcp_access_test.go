@@ -44,7 +44,7 @@ var _ = Describe(
 				list, err := session.ListTools(ctx, nil)
 				Expect(err).NotTo(HaveOccurred())
 				want := pinned()
-				var names []string
+				names := make([]string, 0, len(list.Tools))
 				for _, tool := range list.Tools {
 					names = append(names, tool.Name)
 					text, err := json.Marshal(tool)
