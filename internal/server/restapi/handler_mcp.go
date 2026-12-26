@@ -109,7 +109,9 @@ type mcpQueueItem struct {
 
 // MediaMCPHandler uses the same authenticated request context and operation
 // implementations as the REST API. It is mounted only when explicitly enabled.
-func (s *Server) MediaMCPHandler() http.Handler {
+// Without writes it serves mcpReadingTools alone; an administrator is required
+// either way.
+func (s *Server) MediaMCPHandler(writes bool) http.Handler {
 	server := mcp.NewServer(&mcp.Implementation{Name: "streamline-media"}, nil)
 	choices := &releaseChoices{entries: make(map[string]releaseChoice)}
 	s.registerMCPMovies(server)
@@ -120,13 +122,18 @@ func (s *Server) MediaMCPHandler() http.Handler {
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.mcpDownloadStatus)
 	nonDestructive := false
-	server.AddResource(&mcp.Resource{
-		URI: releasePickerURI, Name: "Release picker", MIMEType: appMIME,
-	}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{
-			{URI: releasePickerURI, MIMEType: appMIME, Text: releasePickerHTML},
-		}}, nil
-	})
+	if writes {
+		server.AddResource(&mcp.Resource{
+			URI: releasePickerURI, Name: "Release picker", MIMEType: appMIME,
+		}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{
+				{URI: releasePickerURI, MIMEType: appMIME, Text: releasePickerHTML},
+			}}, nil
+		})
+	} else {
+		// The picker only serves to start a download, so it goes too.
+		server.AddReceivingMiddleware(mcpReadingOnly)
+	}
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "search_movie_releases",
 		Description: "Find eligible releases for a movie already in Streamline. Show the options and let the user choose before starting a download.",

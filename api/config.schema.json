@@ -521,7 +521,12 @@
         "media_mcp_enabled": {
           "type": "boolean",
           "default": false,
-          "description": "Enable authenticated admin MCP access to movie releases and the download queue."
+          "description": "Serve the media MCP endpoint at /api/v1/mcp to authenticated administrators. On its own it only reads: see media_mcp_writes."
+        },
+        "media_mcp_writes": {
+          "type": "boolean",
+          "default": false,
+          "description": "Also serve the MCP tools that change something: adding a title to the library, searching for releases, starting a download, pausing or resuming one. Off, they are left out of the tool list and a call to one is refused. Does nothing without media_mcp_enabled. read_only does not turn it off: that setting is about this file."
         },
         "cors_origins": {
           "type": "array",

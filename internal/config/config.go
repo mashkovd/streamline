@@ -111,6 +111,9 @@ type ServerConfig struct {
 	// exactly as the browser sends it in Origin.
 	CORSOrigins     []string `koanf:"cors_origins"`
 	MediaMCPEnabled bool     `koanf:"media_mcp_enabled"`
+	// MediaMCPWrites opens the MCP tools that change something. Off, the
+	// endpoint serves the reading ones alone.
+	MediaMCPWrites bool `koanf:"media_mcp_writes"`
 }
 
 type AuthConfig struct {
@@ -1260,6 +1263,7 @@ func defaults() map[string]any {
 		"server.port":                           8080,
 		"server.trusted_proxies":                []string{},
 		"server.media_mcp_enabled":              false,
+		"server.media_mcp_writes":               false,
 		"server.cors_origins":                   []string{},
 		"data_dir":                              "./data",
 		"read_only":                             false,

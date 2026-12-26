@@ -7,6 +7,17 @@ Streamline SHALL expose a disabled-by-default MCP endpoint and require an authen
 - **WHEN** a caller without authenticated admin credentials calls the endpoint
 - **THEN** it cannot use media tools or read app resources
 
+### Requirement: Writing is a separate choice
+While `server.media_mcp_writes` is off, the default, the server SHALL serve only tools declared as reading. A tool that is not declared SHALL count as writing.
+
+#### Scenario: Call a writing tool on a reading endpoint
+- **WHEN** an administrator calls a tool that is not declared as reading while writes are off
+- **THEN** the server refuses before any effect, names the setting, and leaves the tool out of the list
+
+#### Scenario: Writes allowed
+- **WHEN** writes are on
+- **THEN** the server serves the complete pinned tool list
+
 ### Requirement: Explicit movie release choice
 The MCP server SHALL present release options for a managed movie and SHALL dispatch only the confirmed choice identified by a short-lived ID belonging to the caller.
 

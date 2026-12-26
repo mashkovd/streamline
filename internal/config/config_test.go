@@ -66,6 +66,8 @@ var _ = Describe("Config", Label("unit", "config"), func() {
 
 				Expect(cfg.Server.Host).To(Equal("0.0.0.0"))
 				Expect(cfg.Server.Port).To(Equal(uint16(8080)))
+				Expect(cfg.Server.MediaMCPEnabled).To(BeFalse())
+				Expect(cfg.Server.MediaMCPWrites).To(BeFalse())
 				Expect(cfg.DataDir).To(Equal("./data"))
 				Expect(cfg.DatabasePath()).To(Equal("data/streamline.db"))
 				Expect(cfg.Auth.Mode).To(Equal("full"))

@@ -22,8 +22,8 @@ var _ = Describe(
 	"Media MCP tool list",
 	Label("unit", "server", "media-mcp"),
 	func() {
-		It("is served exactly as it was pinned", func() {
-			handler := New(Deps{}).MediaMCPHandler()
+		It("is served exactly as it was pinned once writing is allowed", func() {
+			handler := New(Deps{}).MediaMCPHandler(true)
 			var sessionID string
 			post := func(body string) string {
 				GinkgoHelper()

@@ -22,15 +22,18 @@ import (
 
 var _ = Describe("Media MCP", Label("unit", "server", "media-mcp"), func() {
 	It("requires an authenticated administrator", func() {
-		handler := (&Server{}).MediaMCPHandler()
-		for _, claims := range []*auth.Claims{nil, {Role: "admin"}, {Role: "member", UserID: 2}} {
-			req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp", nil)
-			if claims != nil {
-				req = req.WithContext(auth.ContextWithClaims(req.Context(), claims))
+		for _, writes := range []bool{false, true} {
+			handler := (&Server{}).MediaMCPHandler(writes)
+			for _, claims := range []*auth.Claims{nil, {Role: "admin"}, {Role: "member", UserID: 2}} {
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp", nil)
+				if claims != nil {
+					req = req.WithContext(
+						auth.ContextWithClaims(req.Context(), claims))
+				}
+				out := httptest.NewRecorder()
+				handler.ServeHTTP(out, req)
+				Expect(out.Code).To(Equal(http.StatusForbidden))
 			}
-			out := httptest.NewRecorder()
-			handler.ServeHTTP(out, req)
-			Expect(out.Code).To(Equal(http.StatusForbidden))
 		}
 	})
 
@@ -298,9 +301,17 @@ var _ = Describe("Media MCP", Label("unit", "server", "media-mcp"), func() {
 	)
 })
 
+// connectMediaMCP opens a session with every tool served.
 func connectMediaMCP(ctx SpecContext, server *Server) *mcp.ClientSession {
 	GinkgoHelper()
-	handler := server.MediaMCPHandler()
+	return connectMCPHandler(ctx, server.MediaMCPHandler(true))
+}
+
+func connectMCPHandler(
+	ctx SpecContext,
+	handler http.Handler,
+) *mcp.ClientSession {
+	GinkgoHelper()
 	httpServer := httptest.NewServer(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ctx := auth.ContextWithClaims(

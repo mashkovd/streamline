@@ -645,6 +645,7 @@ func NewFromConfig(ctx context.Context) (*App, error) {
 	// 11. HTTP server
 	srv := New(Config{
 		MediaMCPEnabled: cfg.Server.MediaMCPEnabled,
+		MediaMCPWrites:  cfg.Server.MediaMCPWrites,
 		DB:              store,
 		Ent:             dbClient,
 		Movies:          movieSvc,

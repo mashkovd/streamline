@@ -65,6 +65,7 @@ type LookupArt interface {
 // build the web + restapi handlers and apply auth middleware.
 type Config struct {
 	MediaMCPEnabled bool
+	MediaMCPWrites  bool
 	DB              db.Store
 	Ent             *ent.Client
 	Movies          movie.Manager
@@ -224,7 +225,7 @@ func New(cfg Config) *Server {
 	restapi.Mount(s.router, s.api)
 	mediaMCP := http.NotFoundHandler()
 	if cfg.MediaMCPEnabled {
-		mediaMCP = s.api.MediaMCPHandler()
+		mediaMCP = s.api.MediaMCPHandler(cfg.MediaMCPWrites)
 	}
 	s.router.Handle("/api/v1/mcp", mediaMCP)
 	web.Mount(s.router, s.web)
